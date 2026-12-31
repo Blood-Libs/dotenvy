@@ -1,0 +1,291 @@
+/// Reusable, O(1)-reset, HashDoS-safe flat substitution table backed by a
+/// single contiguous byte arena and generation-stamped open-addressing index.
+///
+/// Used internally by [[EnvStream]] and [[EnvDoc]] to track previously parsed
+/// `.env` variables for `$VAR` / `${VAR}` substitution with zero per-entry
+/// heap allocations across document resets.
+namespace dotenvy
+
+/// Span record stored per unique key in [[SubTable]].
+@derive(Copy, Eq)
+priv struct SubSlot {
+    priv key_off: u32,
+    priv key_len: u32,
+    priv val_off: u32,
+    priv val_len: u32,
+    priv hash: u64,
+    priv has_val: bool,
+}
+
+/// Result of looking up a key in [[SubTable]].
+@derive(Copy, Eq)
+priv struct SubHit {
+    priv found: bool,
+    priv has_val: bool,
+    priv val_off: u64,
+    priv val_len: u64,
+}
+
+priv const SUB_MISS: SubHit = SubHit { found: false, has_val: false, val_off: 0u64, val_len: 0u64 }
+
+/// Threshold below which linear scan over `entries` avoids probing `slots`.
+priv const SUB_LINEAR_MAX: u64 = 8u64
+
+/// Reusable flat substitution table with O(1) `.clear()` via generation tags.
+priv struct SubTable {
+    priv sip_key: std.crypto.SipKey,
+    priv arena: std.bytes.Bytes,
+    priv entries: Vec<SubSlot>,
+    /// Packed `(gen: u32 << 32) | entry_idx: u32`. A slot is live iff
+    /// `(slot >> 32) == gen`.
+    priv slots: Vec<u64>,
+    priv gen: u32,
+}
+
+@inline
+priv fn sub_table_new() -> SubTable {
+    sub_table_with_capacity(0u64, 0u64)
+}
+
+priv fn sub_table_with_capacity(entry_cap: u64, arena_cap: u64) -> SubTable {
+    let slot_cap: u64 = if entry_cap > SUB_LINEAR_MAX {
+        next_pow2_slots(entry_cap)
+    } else {
+        0u64
+    }
+    SubTable {
+        sip_key: default_sip_key(),
+        arena: if arena_cap > 0u64 { std.bytes.Bytes.with_capacity(arena_cap) } else { std.bytes.Bytes.new() },
+        entries: if entry_cap > 0u64 { Vec.with_capacity(entry_cap) } else { Vec.new() },
+        slots: if slot_cap > 0u64 { Vec.filled(slot_cap, 0u64) } else { Vec.new() },
+        gen: 1u32,
+    }
+}
+
+@inline
+priv fn next_pow2_slots(entries: u64) -> u64 {
+    // Keep load factor <= 50% for very fast probing.
+    let need: u64 = if entries < 8u64 { 16u64 } else { entries * 2u64 }
+    let p: u64 = 16u64
+    while p < need && p < 0x4000_0000u64 {
+        p = p << 1u64
+    }
+    p
+}
+
+/// Clear all stored keys/values in O(1) while retaining all buffer capacity.
+@inline
+priv fn sub_table_clear(mut t: SubTable) {
+    t.arena.clear()
+    t.entries.clear()
+    if t.gen == 0xFFFF_FFFEu32 {
+        let i: u64 = 0u64
+        let sn: u64 = t.slots.len()
+        while i < sn {
+            t.slots[i] = 0u64
+            i += 1u64
+        }
+        t.gen = 1u32
+    } else {
+        t.gen += 1u32
+    }
+}
+
+@inline
+priv fn SubTable.hash_bytes(t: SubTable, key: [u8]) -> u64 {
+    t.sip_key.hash13(key)
+}
+
+@inline
+priv fn SubTable.key_eq(t: SubTable, slot: SubSlot, key: [u8]) -> bool {
+    let kl: u64 = slot.key_len.to_u64()
+    if kl != key.len() {
+        return false
+    }
+    let ko: u64 = slot.key_off.to_u64()
+    let ab: [u8] = t.arena.view_of()
+    std.bytes.eq(ab[ko..ko + kl], key)
+}
+
+/// Rebuild the open-addressing index to at least `new_cap` slots (power of two).
+priv fn SubTable.rehash(mut t: SubTable, new_cap: u64) {
+    t.slots.clear()
+    let i: u64 = 0u64
+    while i < new_cap {
+        t.slots.push(0u64)
+        i += 1u64
+    }
+    t.gen = 1u32
+    let mask: u64 = new_cap - 1u64
+    let tag: u64 = 1u64 << 32u64
+    let n: u64 = t.entries.len()
+    let idx: u64 = 0u64
+    while idx < n {
+        let h: u64 = t.entries[idx].hash
+        let s: u64 = h & mask
+        while (t.slots[s] >> 32u64) == 1u64 {
+            s = (s + 1u64) & mask
+        }
+        t.slots[s] = tag | idx
+        idx += 1u64
+    }
+}
+
+/// Look up `key` in `t` with zero allocations.
+@inline
+priv fn sub_table_lookup(t: SubTable, key: [u8]) -> SubHit {
+    let n: u64 = t.entries.len()
+    if n == 0u64 {
+        return SUB_MISS
+    }
+    let sn: u64 = t.slots.len()
+    if sn == 0u64 {
+        let i: u64 = 0u64
+        while i < n {
+            let e: SubSlot = t.entries[i]
+            if t.key_eq(e, key) {
+                return SubHit {
+                    found: true,
+                    has_val: e.has_val,
+                    val_off: e.val_off.to_u64(),
+                    val_len: e.val_len.to_u64(),
+                }
+            }
+            i += 1u64
+        }
+        return SUB_MISS
+    }
+    let h: u64 = t.hash_bytes(key)
+    let mask: u64 = sn - 1u64
+    let gen64: u64 = t.gen.to_u64()
+    let s: u64 = h & mask
+    let steps: u64 = 0u64
+    while steps < sn {
+        let cell: u64 = t.slots[s]
+        if (cell >> 32u64) != gen64 {
+            return SUB_MISS
+        }
+        let idx: u64 = cell & 0xFFFF_FFFFu64
+        let e: SubSlot = t.entries[idx]
+        if e.hash == h && t.key_eq(e, key) {
+            return SubHit {
+                found: true,
+                has_val: e.has_val,
+                val_off: e.val_off.to_u64(),
+                val_len: e.val_len.to_u64(),
+            }
+        }
+        s = (s + 1u64) & mask
+        steps += 1u64
+    }
+    SUB_MISS
+}
+
+/// Insert or overwrite `(key, val)` in `t`. When `has_val` is `false`,
+/// represents `None` in `dotenvy`'s `substitution_data` (empty value line).
+priv fn sub_table_insert(mut t: SubTable, key: [u8], val: [u8], has_val: bool) {
+    let n: u64 = t.entries.len()
+    let sn: u64 = t.slots.len()
+
+    // Promote from linear mode to hash index once > SUB_LINEAR_MAX entries.
+    if sn == 0u64 && n >= SUB_LINEAR_MAX {
+        t.rehash(32u64)
+        sn = t.slots.len()
+    } else if sn > 0u64 && (n + 1u64) * 2u64 > sn {
+        t.rehash(sn * 2u64)
+        sn = t.slots.len()
+    }
+
+    if sn == 0u64 {
+        let i: u64 = 0u64
+        while i < n {
+            if t.key_eq(t.entries[i], key) {
+                let vo: u32 = t.arena.len().to_u32()
+                if has_val && !val.is_empty() {
+                    t.arena.push_bytes(val)
+                }
+                let old: SubSlot = t.entries[i]
+                t.entries[i] = SubSlot {
+                    key_off: old.key_off,
+                    key_len: old.key_len,
+                    val_off: vo,
+                    val_len: if has_val { val.len().to_u32() } else { 0u32 },
+                    hash: old.hash,
+                    has_val,
+                }
+                return
+            }
+            i += 1u64
+        }
+        let h: u64 = t.hash_bytes(key)
+        let ko: u32 = t.arena.len().to_u32()
+        t.arena.push_bytes(key)
+        let vo: u32 = t.arena.len().to_u32()
+        if has_val && !val.is_empty() {
+            t.arena.push_bytes(val)
+        }
+        t.entries.push(SubSlot {
+            key_off: ko,
+            key_len: key.len().to_u32(),
+            val_off: vo,
+            val_len: if has_val { val.len().to_u32() } else { 0u32 },
+            hash: h,
+            has_val,
+        })
+        return
+    }
+
+    let h: u64 = t.hash_bytes(key)
+    let mask: u64 = sn - 1u64
+    let gen64: u64 = t.gen.to_u64()
+    let s: u64 = h & mask
+    let steps: u64 = 0u64
+    while steps < sn {
+        let cell: u64 = t.slots[s]
+        if (cell >> 32u64) != gen64 {
+            let ko: u32 = t.arena.len().to_u32()
+            t.arena.push_bytes(key)
+            let vo: u32 = t.arena.len().to_u32()
+            if has_val && !val.is_empty() {
+                t.arena.push_bytes(val)
+            }
+            let idx: u64 = t.entries.len()
+            t.entries.push(SubSlot {
+                key_off: ko,
+                key_len: key.len().to_u32(),
+                val_off: vo,
+                val_len: if has_val { val.len().to_u32() } else { 0u32 },
+                hash: h,
+                has_val,
+            })
+            t.slots[s] = (gen64 << 32u64) | idx
+            return
+        }
+        let idx: u64 = cell & 0xFFFF_FFFFu64
+        let e: SubSlot = t.entries[idx]
+        if e.hash == h && t.key_eq(e, key) {
+            let vo: u32 = t.arena.len().to_u32()
+            if has_val && !val.is_empty() {
+                t.arena.push_bytes(val)
+            }
+            t.entries[idx] = SubSlot {
+                key_off: e.key_off,
+                key_len: e.key_len,
+                val_off: vo,
+                val_len: if has_val { val.len().to_u32() } else { 0u32 },
+                hash: e.hash,
+                has_val,
+            }
+            return
+        }
+        s = (s + 1u64) & mask
+        steps += 1u64
+    }
+}
+
+/// Borrow the value bytes of a [[SubHit]] directly from `t.arena`.
+@inline
+priv fn sub_table_hit_bytes(t: SubTable, hit: SubHit) -> [u8] {
+    let ab: [u8] = t.arena.view_of()
+    ab[hit.val_off..hit.val_off + hit.val_len]
+}

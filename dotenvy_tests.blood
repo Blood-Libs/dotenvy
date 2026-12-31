@@ -1,0 +1,782 @@
+/// Full `dotenvy 0.15.7` upstream behavioral parity tests, edge cases,
+/// `EnvLookup` service tests, optional default-value expansion tests, SIMD
+/// boundary tests, and `.env` serializer tests.
+namespace dotenvy
+
+priv fn assert_entries_eq(actual: Vec<Entry>, expected: [(str, str)]) needs { std.r#test.Asserts } {
+    assert actual.len() == expected.len()
+    let i: u64 = 0u64
+    let n: u64 = expected.len()
+    while i < n {
+        assert actual[i].key == expected[i].0
+        assert actual[i].value == expected[i].1
+        i += 1u64
+    }
+}
+
+priv fn collect_iter_results(mut it: EnvIter) -> Vec<Result<Entry, Error>> {
+    let out: Vec<Result<Entry, Error>> = Vec.new()
+    while true {
+        match try it.next() {
+            .Ok(.Some(e)) => out.push(.Ok(move e)),
+            .Ok(.None) => return out,
+            .Err(err) => out.push(.Err(move err)),
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 1. Upstream `src/parse.rs` Unit Tests
+// ---------------------------------------------------------------------------
+
+test "upstream_parse_line_env" {
+    // Exact port of `dotenvy 0.15.7` `src/parse.rs::test::test_parse_line_env`
+    // Note 5 spaces after 'KEY8=' below.
+    let src: str = "\nKEY=1\nKEY2=\"2\"\nKEY3='3'\nKEY4='fo ur'\nKEY5=\"fi ve\"\nKEY6=s\\ ix\nKEY7=\nKEY8=     \nKEY9=   # foo\nKEY10  =\"whitespace before =\"\nKEY11=    \"whitespace after =\"\nexport=\"export as key\"\nexport   SHELL_LOVER=1\n"
+    let got: Vec<Entry> = from_str(src)?
+    let want: [(str, str); 13] = [
+        ("KEY", "1"),
+        ("KEY2", "2"),
+        ("KEY3", "3"),
+        ("KEY4", "fo ur"),
+        ("KEY5", "fi ve"),
+        ("KEY6", "s ix"),
+        ("KEY7", ""),
+        ("KEY8", ""),
+        ("KEY9", ""),
+        ("KEY10", "whitespace before ="),
+        ("KEY11", "whitespace after ="),
+        ("export", "export as key"),
+        ("SHELL_LOVER", "1"),
+    ]
+    assert_entries_eq(got, want)
+}
+
+test "upstream_parse_line_comment" {
+    // Exact port of `src/parse.rs::test::test_parse_line_comment`
+    let src: str = "\n# foo=bar\n#    "
+    let got: Vec<Entry> = from_str(src)?
+    assert got.is_empty()
+}
+
+test "upstream_parse_line_invalid" {
+    // Exact port of `src/parse.rs::test::test_parse_line_invalid`
+    let src: str = "\n  invalid    \nvery bacon = yes indeed\n=value"
+    let it: EnvIter = from_str_iter(src)
+    let results: Vec<Result<Entry, Error>> = collect_iter_results(mut it)
+    assert results.len() == 3u64
+    assert results[0u64].is_err()
+    assert results[1u64].is_err()
+    assert results[2u64].is_err()
+}
+
+test "upstream_parse_value_escapes" {
+    // Exact port of `src/parse.rs::test::test_parse_value_escapes`
+    let src: str = "\nKEY=my\\ cool\\ value\nKEY2=\\$$sweet\nKEY3=\"awesome stuff \\\"mang\\\"\"\nKEY4='sweet $$\\fgs'\\''fds'\nKEY5=\"'\\\"yay\\\\\"\\ \"stuff\"\nKEY6=\"lol\" #well you see when I say lol wh\nKEY7=\"line 1\\nline 2\"\n"
+    let got: Vec<Entry> = from_str(src)?
+    let want: [(str, str); 7] = [
+        ("KEY", "my cool value"),
+        ("KEY2", "$$sweet"),
+        ("KEY3", "awesome stuff \"mang\""),
+        ("KEY4", "sweet $$\\fgs'fds"),
+        ("KEY5", "'\"yay\\ stuff"),
+        ("KEY6", "lol"),
+        ("KEY7", "line 1\nline 2"),
+    ]
+    assert_entries_eq(got, want)
+}
+
+test "upstream_parse_value_escapes_invalid" {
+    // Exact port of `src/parse.rs::test::test_parse_value_escapes_invalid`
+    // Note: in `dotenvy 0.15.7`, KEY2="why swallows lines 3 & 4 until EOF -> 2 Err items!
+    let src: str = "\nKEY=my uncool value\nKEY2=\"why\nKEY3='please stop''\nKEY4=h\\8u\n"
+    let it: EnvIter = from_str_iter(src)
+    let results: Vec<Result<Entry, Error>> = collect_iter_results(mut it)
+    assert results.len() == 2u64
+    assert results[0u64] is .Err(.LineParse { line: "my uncool value", pos: 3u64 })
+    assert results[1u64] is .Err(.LineParse { .. })
+
+    // Verify each invalid line individually as well
+    let r1: Result<Vec<Entry>, Error> = try from_str("KEY=my uncool value\n")
+    assert r1 is .Err(.LineParse { line: "my uncool value", pos: 3u64 })
+    let r2: Result<Vec<Entry>, Error> = try from_str("KEY2=\"why\n")
+    assert r2 is .Err(.LineParse { .. })
+    let r3: Result<Vec<Entry>, Error> = try from_str("KEY3='please stop''\n")
+    assert r3 is .Err(.LineParse { .. })
+    let r4: Result<Vec<Entry>, Error> = try from_str("KEY4=h\\8u\n")
+    assert r4 is .Err(.LineParse { line: "h\\8u", pos: 2u64 })
+}
+
+// ---------------------------------------------------------------------------
+// 2. Upstream `src/parse.rs::variable_substitution_tests`
+// ---------------------------------------------------------------------------
+
+test "upstream_variable_in_braces_surrounded_by_quotes" {
+    let src: str = "\n            KEY=test\n            KEY1=\"$${KEY}\"\n            "
+    let got: Vec<Entry> = from_str(src)?
+    let want: [(str, str); 2] = [("KEY", "test"), ("KEY1", "test")]
+    assert_entries_eq(got, want)
+}
+
+test "upstream_substitute_undefined_variables_to_empty_string" {
+    let src: str = "KEY=\">$$KEY1<>$${KEY2}<\""
+    let got: Vec<Entry> = from_str(src)?
+    let want: [(str, str); 1] = [("KEY", "><><")]
+    assert_entries_eq(got, want)
+}
+
+test "upstream_do_not_substitute_variables_with_dollar_escaped" {
+    let src: str = "KEY=>\\$$KEY1<>\\$${KEY2}<"
+    let got: Vec<Entry> = from_str(src)?
+    let want: [(str, str); 1] = [("KEY", ">$$KEY1<>$${KEY2}<")]
+    assert_entries_eq(got, want)
+}
+
+test "upstream_do_not_substitute_in_weak_quotes_with_dollar_escaped" {
+    let src: str = "KEY=\">\\$$KEY1<>\\$${KEY2}<\""
+    let got: Vec<Entry> = from_str(src)?
+    let want: [(str, str); 1] = [("KEY", ">$$KEY1<>$${KEY2}<")]
+    assert_entries_eq(got, want)
+}
+
+test "upstream_do_not_substitute_in_strong_quotes" {
+    let src: str = "KEY='>$${KEY1}<>$$KEY2<'"
+    let got: Vec<Entry> = from_str(src)?
+    let want: [(str, str); 1] = [("KEY", ">$${KEY1}<>$$KEY2<")]
+    assert_entries_eq(got, want)
+}
+
+test "upstream_same_variable_reused" {
+    let src: str = "\n    KEY=VALUE\n    KEY1=$$KEY$$KEY\n    "
+    let got: Vec<Entry> = from_str(src)?
+    let want: [(str, str); 2] = [("KEY", "VALUE"), ("KEY1", "VALUEVALUE")]
+    assert_entries_eq(got, want)
+}
+
+test "upstream_key_with_dot" {
+    let src: str = "\n    KEY.Value=VALUE\n    "
+    let got: Vec<Entry> = from_str(src)?
+    let want: [(str, str); 1] = [("KEY.Value", "VALUE")]
+    assert_entries_eq(got, want)
+}
+
+test "upstream_recursive_substitution" {
+    let src: str = "\n            KEY=$${KEY1}+KEY_VALUE\n            KEY1=$${KEY}+KEY1_VALUE\n            "
+    let got: Vec<Entry> = from_str(src)?
+    let want: [(str, str); 2] = [
+        ("KEY", "+KEY_VALUE"),
+        ("KEY1", "+KEY_VALUE+KEY1_VALUE"),
+    ]
+    assert_entries_eq(got, want)
+}
+
+test "upstream_variable_without_braces_substituted_before_separators" {
+    let src: str = "\n            KEY1=test_user\n            KEY1_1=test_user_with_separator\n            KEY=\">$$KEY1_1<>$$KEY1}<>$$KEY1{<\"\n            "
+    let got: Vec<Entry> = from_str(src)?
+    let want: [(str, str); 3] = [
+        ("KEY1", "test_user"),
+        ("KEY1_1", "test_user_with_separator"),
+        ("KEY", ">test_user_1<>test_user}<>test_user{<"),
+    ]
+    assert_entries_eq(got, want)
+}
+
+test "upstream_substitute_variable_from_base_env" {
+    let env: EnvMap = EnvMap.new()
+    env.insert("KEY11", "test_user_env")
+    let got: Vec<Entry> = from_str_with("KEY=\">$${KEY11}<\"", Options.new(), env)?
+    let want: [(str, str); 1] = [("KEY", ">test_user_env<")]
+    assert_entries_eq(got, want)
+}
+
+test "upstream_substitute_base_env_overrides_dotenv_in_substitution" {
+    let env: EnvMap = EnvMap.new()
+    env.insert("KEY11", "test_user_env")
+    let src: str = "\n    KEY11=test_user\n    KEY=\">$${KEY11}<\"\n    "
+    let got: Vec<Entry> = from_str_with(src, Options.new(), env)?
+    let want: [(str, str); 2] = [
+        ("KEY11", "test_user"),
+        ("KEY", ">test_user_env<"),
+    ]
+    assert_entries_eq(got, want)
+}
+
+test "upstream_consequent_substitutions" {
+    let src: str = "\n    KEY1=test_user\n    KEY2=$$KEY1_2\n    KEY=>$${KEY1}<>$${KEY2}<\n    "
+    let got: Vec<Entry> = from_str(src)?
+    let want: [(str, str); 3] = [
+        ("KEY1", "test_user"),
+        ("KEY2", "test_user_2"),
+        ("KEY", ">test_user<>test_user_2<"),
+    ]
+    assert_entries_eq(got, want)
+}
+
+test "upstream_consequent_substitutions_with_one_missing" {
+    let src: str = "\n    KEY2=$$KEY1_2\n    KEY=>$${KEY1}<>$${KEY2}<\n    "
+    let got: Vec<Entry> = from_str(src)?
+    let want: [(str, str); 2] = [
+        ("KEY2", "_2"),
+        ("KEY", "><>_2<"),
+    ]
+    assert_entries_eq(got, want)
+}
+
+// ---------------------------------------------------------------------------
+// 3. Upstream `src/parse.rs::error_tests` & `src/errors.rs`
+// ---------------------------------------------------------------------------
+
+test "upstream_error_unfinished_substitutions" {
+    let wrong_value: str = ">$${KEY{<"
+    let src: str = "\n    KEY=VALUE\n    KEY1=$wrong_value\n    "
+    let it: EnvIter = from_str_iter(src)
+    let results: Vec<Result<Entry, Error>> = collect_iter_results(mut it)
+    assert results.len() == 2u64
+    assert results[0u64] == .Ok(Entry.new("KEY", "VALUE"))
+    assert results[1u64] == .Err(.LineParse { line: wrong_value.clone(), pos: wrong_value.len() - 1u64 })
+}
+
+test "upstream_error_dot_as_first_char_of_key" {
+    let wrong: str = ".Key=VALUE"
+    let it: EnvIter = from_str_iter(wrong)
+    let results: Vec<Result<Entry, Error>> = collect_iter_results(mut it)
+    assert results.len() == 1u64
+    assert results[0u64] == .Err(.LineParse { line: wrong.clone(), pos: 0u64 })
+}
+
+test "upstream_error_illegal_format" {
+    let wrong: str = "<><><>"
+    let it: EnvIter = from_str_iter(wrong)
+    let results: Vec<Result<Entry, Error>> = collect_iter_results(mut it)
+    assert results.len() == 1u64
+    assert results[0u64] == .Err(.LineParse { line: wrong.clone(), pos: 0u64 })
+}
+
+test "upstream_error_illegal_escape" {
+    let wrong_escape: str = ">\\f<"
+    let src: str = "VALUE=$wrong_escape"
+    let it: EnvIter = from_str_iter(src)
+    let results: Vec<Result<Entry, Error>> = collect_iter_results(mut it)
+    assert results.len() == 1u64
+    assert results[0u64] == .Err(.LineParse { line: wrong_escape.clone(), pos: 2u64 })
+}
+
+test "upstream_error_display_format" {
+    let e: Error = .LineParse { line: "test line", pos: 2u64 }
+    assert e.display() == "Error parsing line: 'test line', error at line index: 2"
+    assert e.is_line_parse()
+    assert !e.is_invalid_utf8()
+    assert e.code() == 1u64
+}
+
+// ---------------------------------------------------------------------------
+// 4. Upstream Integration Tests (`tests/*.rs`)
+// ---------------------------------------------------------------------------
+
+test "upstream_ignore_bom" {
+    // Exact port of `tests/test-ignore-bom.rs`
+    let bom_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    bom_bytes.push_byte(0xEFu8)
+    bom_bytes.push_byte(0xBBu8)
+    bom_bytes.push_byte(0xBFu8)
+    bom_bytes.push_str("TESTKEY=test_val")
+
+    // Default `from_bytes` & `load_bytes_map` strip leading BOM (matches `dotenvy::from_read` / `load`)
+    let got: Vec<Entry> = from_bytes(bom_bytes.view_of())?
+    let want: [(str, str); 1] = [("TESTKEY", "test_val")]
+    assert_entries_eq(got, want)
+
+    let env: EnvMap = EnvMap.new()
+    load_bytes_map(bom_bytes.view_of(), mut env)?
+    assert env.get("TESTKEY")? == "test_val"
+
+    // Raw `from_bytes_iter` (`Options.raw()`) does NOT strip BOM (matches `dotenvy::from_read_iter`)
+    let it: EnvIter = from_bytes_iter(bom_bytes.view_of())
+    let raw_res: Result<Option<Entry>, Error> = try it.next()
+    assert raw_res is .Err(.LineParse { pos: 0u64, .. })
+
+    // Calling `EnvIter.load_into` strips BOM before loading (matches `dotenvy::Iter::load`)
+    let it2: EnvIter = from_bytes_iter(bom_bytes.view_of())
+    let env2: EnvMap = EnvMap.new()
+    it2.load_into(mut env2)?
+    assert env2.get("TESTKEY")? == "test_val"
+}
+
+test "upstream_multiline" {
+    // Exact port of `tests/test-multiline.rs`
+    let value: str = "-----BEGIN PRIVATE KEY-----\n-----END PRIVATE KEY-----\\n\\\"QUOTED\\\""
+    let weak: str = "-----BEGIN PRIVATE KEY-----\n-----END PRIVATE KEY-----\n\"QUOTED\""
+    let src: str = "\nKEY=my\\ cool\\ value\nKEY3=\"awesome \\\"stuff\\\"\nmore\non other\nlines\"\nKEY4='hello '\\''world'\"\ngood ' \\'morning\"\nWEAK=\"$value\"\nSTRONG='$value'\n"
+
+    let env: EnvMap = EnvMap.new()
+    load_map(src, mut env)?
+    assert env.get("KEY")? == "my cool value"
+    assert env.get("KEY3")? == "awesome \"stuff\"\nmore\non other\nlines"
+    assert env.get("KEY4")? == "hello 'world\ngood ' 'morning"
+    assert env.get("WEAK")? == weak
+    assert env.get("STRONG")? == value
+}
+
+test "upstream_multiline_comment_issue_12" {
+    // Exact port of `tests/test-multiline-comment.rs`
+    let src: str = "\n# Start of .env file\n# Comment line with single ' quote\n# Comment line with double \" quote\n # Comment line with double \" quote and starts with a space\nTESTKEY1=test_val # 1 '\" comment\nTESTKEY2=test_val_with_#_hash # 2 '\" comment\nTESTKEY3=\"test_val quoted with # hash\" # 3 '\" comment\nTESTKEY4=\"Line 1\n# Line 2\nLine 3\" # 4 Multiline \"' comment\nTESTKEY5=\"Line 4\n# Line 5\nLine 6\n\" # 5 Multiline \"' comment\n# End of .env file\n"
+
+    let env: EnvMap = EnvMap.new()
+    load_map(src, mut env)?
+    assert env.get("TESTKEY1")? == "test_val"
+    assert env.get("TESTKEY2")? == "test_val_with_#_hash"
+    assert env.get("TESTKEY3")? == "test_val quoted with # hash"
+    assert env.get("TESTKEY4")? == "Line 1\n# Line 2\nLine 3"
+    assert env.get("TESTKEY5")? == "Line 4\n# Line 5\nLine 6\n"
+}
+
+test "upstream_variable_substitutions_integration" {
+    // Exact port of `tests/test-variable-substitution.rs`
+    let env: EnvMap = EnvMap.new()
+    env.insert("KEY", "value")
+    env.insert("KEY1", "value1")
+
+    let common_string: str = "$$ZZZ>>$$KEY>>$$KEY1>>$${KEY}1>>$$KEY_U>>$${KEY_U}>>\\$$KEY"
+    let src: str = "\nKEY1=new_value1\nKEY_U=$$KEY+valueU\n\nSUBSTITUTION_FOR_STRONG_QUOTES='$common_string'\nSUBSTITUTION_FOR_WEAK_QUOTES=\"$common_string\"\nSUBSTITUTION_WITHOUT_QUOTES=$common_string\n"
+
+    load_map(src, mut env)?
+    assert env.get("KEY")? == "value"
+    assert env.get("KEY1")? == "value1"
+    assert env.get("KEY_U")? == "value+valueU"
+    assert env.get("SUBSTITUTION_FOR_STRONG_QUOTES")? == common_string
+    let expected: str = ">>value>>value1>>value1>>value_U>>value+valueU>>$$KEY"
+    assert env.get("SUBSTITUTION_FOR_WEAK_QUOTES")? == expected
+    assert env.get("SUBSTITUTION_WITHOUT_QUOTES")? == expected
+}
+
+test "upstream_load_vs_load_override" {
+    // Exact port of `tests/test-from-read.rs` & `tests/test-from-read-override.rs`
+    let src: str = "TESTKEY=test_val\nTESTKEY=test_val_overridden\nEXISTING=from_file"
+
+    let env1: EnvMap = EnvMap.new()
+    env1.insert("EXISTING", "from_env")
+    load_map(src, mut env1)?
+    assert env1.get("TESTKEY")? == "test_val"
+    assert env1.get("EXISTING")? == "from_env"
+
+    let env2: EnvMap = EnvMap.new()
+    env2.insert("EXISTING", "from_env")
+    load_map_override(src, mut env2)?
+    assert env2.get("TESTKEY")? == "test_val_overridden"
+    assert env2.get("EXISTING")? == "from_file"
+
+    // Verify BTreeMap loaders match identically
+    let bt1: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let _ = bt1.insert("EXISTING", "from_env")
+    load_btree(src, mut bt1)?
+    assert bt1.get_cloned("TESTKEY") == .Some("test_val")
+    assert bt1.get_cloned("EXISTING") == .Some("from_env")
+
+    let bt2: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let _ = bt2.insert("EXISTING", "from_env")
+    load_btree_override(src, mut bt2)?
+    assert bt2.get_cloned("TESTKEY") == .Some("test_val_overridden")
+    assert bt2.get_cloned("EXISTING") == .Some("from_file")
+}
+
+// ---------------------------------------------------------------------------
+// 5. Subtle `dotenvy 0.15.7` Edge Cases & Quirks Parity
+// ---------------------------------------------------------------------------
+
+test "edge_cases_crlf_and_inline_comments_and_whitespace" {
+    // CRLF single-line and multiline preservation
+    let crlf: str = "A=one\r\nB=\"line1\r\nline2\"\r\nC=val  # two spaces before hash\r\nD=val#no_space_hash\r\nE=#immediate_hash\r\n"
+    let got: Vec<Entry> = from_str(crlf)?
+    let want: [(str, str); 5] = [
+        ("A", "one"),
+        ("B", "line1\r\nline2"),
+        ("C", "val"),
+        ("D", "val#no_space_hash"),
+        ("E", ""),
+    ]
+    assert_entries_eq(got, want)
+
+    // Trailing single space at EOF (no newline) puts QuotedLines in WhiteSpace -> LineParse!
+    let r_ws_eof: Result<Vec<Entry>, Error> = try from_str("KEY=val ")
+    assert r_ws_eof == .Err(.LineParse { line: "KEY=val ", pos: 8u64 })
+
+    // Trailing double space at EOF flips WhiteSpace -> Complete -> succeeds!
+    let got2: Vec<Entry> = from_str("KEY=val  ")?
+    let want2: [(str, str); 1] = [("KEY", "val")]
+    assert_entries_eq(got2, want2)
+}
+
+test "edge_cases_escapes_and_substitutions_quirks" {
+    // In `dotenvy 0.15.7`, `\r` and `\t` are rejected as illegal escapes!
+    let r_cr: Result<Vec<Entry>, Error> = try from_str("K=\"a\\rb\"\n")
+    assert r_cr == .Err(.LineParse { line: "\"a\\rb\"", pos: 3u64 })
+    let r_tab: Result<Vec<Entry>, Error> = try from_str("K=\"a\\tb\"\n")
+    assert r_tab == .Err(.LineParse { line: "\"a\\tb\"", pos: 3u64 })
+
+    // Unquoted `$FOO` immediately before closing `"` in `dotenvy 0.15.7` consumes `"` into output -> unclosed weak quote!
+    let r_dq_sub: Result<Vec<Entry>, Error> = try from_str("FOO=bar\nK=\"$$FOO\"\n")
+    assert r_dq_sub == .Err(.LineParse { line: "\"$$FOO\"", pos: 5u64 })
+
+    // Bare `$`, `$$FOO`, `$+foo`, trailing backslash before newline
+    let src: str = "FOO=bar\nA=$$\nB=$$$$FOO\nC=$$+foo\nD=foo\\\n"
+    let got: Vec<Entry> = from_str(src)?
+    let want: [(str, str); 5] = [
+        ("FOO", "bar"),
+        ("A", ""),
+        ("B", "bar"),
+        ("C", "+foo"),
+        ("D", "foo"),
+    ]
+    assert_entries_eq(got, want)
+
+    // Key starting with digit or containing hyphen is rejected in `dotenvy 0.15.7`
+    assert !is_valid_key("")
+    assert !is_valid_key("1ABC")
+    assert !is_valid_key(".ABC")
+    assert !is_valid_key("MY-KEY")
+    assert is_valid_key("_PRIVATE_1.2")
+    assert is_valid_key("export")
+}
+
+test "edge_cases_unicode_and_invalid_utf8_recovery" {
+    // Non-ASCII UTF-8 values + UTF-8 error char index (not byte index!)
+    let got: Vec<Entry> = from_str("GREET=\"olá 🌍 café\"\n")?
+    let want: [(str, str); 1] = [("GREET", "olá 🌍 café")]
+    assert_entries_eq(got, want)
+
+    // Error pos in parse_value is Unicode char index (`café\f` -> 'f' is char index 5, byte index 6)
+    let r_u: Result<Vec<Entry>, Error> = try from_str("K=café\\f\n")
+    assert r_u == .Err(.LineParse { line: "café\\f", pos: 5u64 })
+
+    // Invalid UTF-8 on line 2 yields InvalidUtf8 and iterator recovers on line 3!
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    raw.push_str("OK1=first\n")
+    raw.push_str("BAD=")
+    raw.push_byte(0xFFu8)
+    raw.push_byte(0xFEu8)
+    raw.push_str("\nOK2=second\n")
+
+    let it: EnvIter = from_bytes_iter(raw.view_of())
+    let res: Vec<Result<Entry, Error>> = collect_iter_results(mut it)
+    assert res.len() == 3u64
+    assert res[0u64] == .Ok(Entry.new("OK1", "first"))
+    assert res[1u64] is .Err(.InvalidUtf8 { pos: 10u64 })
+    assert res[2u64] == .Ok(Entry.new("OK2", "second"))
+}
+
+test "edge_cases_parse_line_and_export_variations" {
+    let subs: EnvMap = EnvMap.new()
+    let e1: Option<Entry> = parse_line("export   export=value", mut subs)?
+    assert e1 == .Some(Entry.new("export", "value"))
+    let e2: Option<Entry> = parse_line("exportFOO=bar", mut subs)?
+    assert e2 == .Some(Entry.new("exportFOO", "bar"))
+    let e3: Option<Entry> = parse_line("  # only comment", mut subs)?
+    assert e3 is .None
+    let e4: Option<Entry> = parse_line("REF=$${export}_$${exportFOO}", mut subs)?
+    assert e4 == .Some(Entry.new("REF", "value_bar"))
+}
+
+// ---------------------------------------------------------------------------
+// 6. Pure `EnvLookup` Service & Optional `${VAR:-default}` Mode
+// ---------------------------------------------------------------------------
+
+priv layer StaticTestEnv: EnvLookup {
+    fn get_var(key: view str) -> Option<str> {
+        if key == "EXT" {
+            .Some("from_static")
+        } else {
+            .None
+        }
+    }
+}
+
+test "env_lookup_service_stateless_layers" {
+    let src: str = "LOCAL=from_file\nA=$${EXT}_$${LOCAL}\n"
+
+    // EnvLookup.Empty resolves EXT to ""
+    provide { EnvLookup.Empty } {
+        let got: Vec<Entry> = from_str_lookup(src, Options.new())?
+        let want: [(str, str); 2] = [("LOCAL", "from_file"), ("A", "_from_file")]
+        assert_entries_eq(got, want)
+    }
+
+    // Custom stateless layer
+    provide { StaticTestEnv } {
+        let got: Vec<Entry> = from_str_lookup(src, Options.new())?
+        let want: [(str, str); 2] = [("LOCAL", "from_file"), ("A", "from_static_from_file")]
+        assert_entries_eq(got, want)
+    }
+}
+
+test "env_lookup_service_map_and_btree_layers" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let _ = t.pick(2u64)
+    let src: str = "LOCAL=from_file\nA=$${EXT}_$${LOCAL}\n"
+
+    // EnvLookup.FromMap injects EXT deterministically
+    let env: EnvMap = EnvMap.new()
+    env.insert("EXT", "from_map")
+    provide { EnvLookup.FromMap(env) } {
+        let got: Vec<Entry> = from_str_lookup(src, Options.new())?
+        let want: [(str, str); 2] = [("LOCAL", "from_file"), ("A", "from_map_from_file")]
+        assert_entries_eq(got, want)
+    }
+
+    // EnvLookup.FromBTree injects EXT deterministically
+    let bt: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let _ = bt.insert("EXT", "from_btree")
+    provide { EnvLookup.FromBTree(bt) } {
+        let got: Vec<Entry> = from_str_lookup(src, Options.new())?
+        let want: [(str, str); 2] = [("LOCAL", "from_file"), ("A", "from_btree_from_file")]
+        assert_entries_eq(got, want)
+    }
+}
+
+test "optional_default_values_expansion" {
+    let src: str = "SET=real\nEMPTY=\"\"\nUNSET_COLON=$${MISSING:-fallback}\nUNSET_DASH=$${MISSING-fallback}\nEMPTY_COLON=$${EMPTY:-fallback}\nEMPTY_DASH=$${EMPTY-fallback}\nSET_COLON=$${SET:-fallback}\n"
+
+    // Default (`default_values: false`): exact `dotenvy 0.15.7` (looks up literal "MISSING:-fallback" -> "")
+    let strict: Vec<Entry> = from_str(src)?
+    assert strict[2u64].value == ""
+    assert strict[6u64].value == ""
+
+    // Opt-in `default_values: true`: POSIX `${VAR:-default}` & `${VAR-default}`
+    let opts: Options = Options.new().with_default_values(true)
+    let env: EnvMap = EnvMap.new()
+    let got: Vec<Entry> = from_str_with(src, opts, env)?
+    let want: [(str, str); 7] = [
+        ("SET", "real"),
+        ("EMPTY", ""),
+        ("UNSET_COLON", "fallback"),
+        ("UNSET_DASH", "fallback"),
+        ("EMPTY_COLON", "fallback"),
+        ("EMPTY_DASH", ""),
+        ("SET_COLON", "real"),
+    ]
+    assert_entries_eq(got, want)
+}
+
+// ---------------------------------------------------------------------------
+// 7. SIMD Boundary Tests (15 / 16 / 17 / 31 / 32 / 33 / 64+ Byte Runs)
+// ---------------------------------------------------------------------------
+
+test "simd_boundary_lengths_quotes_and_newlines" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Build values of lengths 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 65, 96
+    let lens: [u64; 12] = [15u64, 16u64, 17u64, 31u64, 32u64, 33u64, 47u64, 48u64, 63u64, 64u64, 65u64, 96u64]
+    let li: u64 = 0u64
+    while li < 12u64 {
+        let len: u64 = lens[li]
+        b.push_str("U_")
+        b.push_u64(len)
+        b.push_str("=")
+        let j: u64 = 0u64
+        while j < len {
+            b.push_byte(0x61u8 + (j % 26u64).to_u8())
+            j += 1u64
+        }
+        b.push_str("\nD_")
+        b.push_u64(len)
+        b.push_str("=\"")
+        let k: u64 = 0u64
+        while k < len {
+            b.push_byte(0x41u8 + (k % 26u64).to_u8())
+            k += 1u64
+        }
+        b.push_str("\\nend\"\nS_")
+        b.push_u64(len)
+        b.push_str("='")
+        let m: u64 = 0u64
+        while m < len {
+            b.push_byte(0x30u8 + (m % 10u64).to_u8())
+            m += 1u64
+        }
+        b.push_str("'\n")
+        li += 1u64
+    }
+
+    let got: Vec<Entry> = from_bytes(b.view_of())?
+    assert got.len() == 36u64
+    let ci: u64 = 0u64
+    while ci < 12u64 {
+        let len: u64 = lens[ci]
+        assert got[ci * 3u64].value.len() == len
+        assert got[ci * 3u64 + 1u64].value.len() == len + 4u64 // + "\nend"
+        assert got[ci * 3u64 + 2u64].value.len() == len
+        ci += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Serializer & Round-Trip Tests
+// ---------------------------------------------------------------------------
+
+test "serializer_styles_and_roundtrip" {
+    assert format_entry("SIMPLE", "hello_123")? == "SIMPLE=hello_123"
+    assert format_entry("EMPTY", "")? == "EMPTY="
+    assert format_entry("HASH_LEAD", "#color")? == "HASH_LEAD=\"#color\""
+    assert format_entry("HASH_MID", "foo#bar")? == "HASH_MID=foo#bar"
+    assert format_entry("SPACES", "hello world")? == "SPACES=\"hello world\""
+    assert format_entry("ESCAPES", "a\"b\\c$$d\ne")? == "ESCAPES=\"a\\\"b\\\\c\\$$d\\ne\""
+    assert format_entry_with("EXPORTED", "1", true, .Auto)? == "export EXPORTED=1"
+    assert format_entry_with("SINGLE_OK", "a $$b #c", false, .Single)? == "SINGLE_OK='a $$b #c'"
+    // Single falls back to Double when value has `'` or `\`
+    assert format_entry_with("SINGLE_FB", "it's\\ok", false, .Single)? == "SINGLE_FB=\"it's\\\\ok\""
+
+    // Invalid key rejected
+    let bad_k: Result<str, Error> = try format_entry("BAD-KEY", "1")
+    assert bad_k is .Err(.InvalidKey { key: "BAD-KEY" })
+
+    // Full document round-trip with tricky values (tabs, CR, LF, $, #, quotes, UTF-8)
+    let entries: Vec<Entry> = [
+        Entry.new("K1", "plain"),
+        Entry.new("K2", ""),
+        Entry.new("K3", "#leading-hash"),
+        Entry.new("K4", "a\tb\rc\nd"),
+        Entry.new("K5", "\"quoted\" and 'single' and \\slash and $${NOT_A_VAR}"),
+        Entry.new("K6", "café 日本 🚀 \u{00A0}"),
+    ]
+
+    let styles: [QuoteStyle; 3] = [.Auto, .Double, .Single]
+    let si: u64 = 0u64
+    while si < 3u64 {
+        let doc: str = format_to_string_with(entries.view_of(), si == 1u64, styles[si])?
+        let parsed: Vec<Entry> = from_str(doc)?
+        assert parsed == entries
+        si += 1u64
+    }
+}
+
+test "env_stream_reuse_and_subtable_promotion" {
+    // Exercise SubTable promotion past linear threshold (> 8 entries) and O(1) reset
+    let doc1: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..24 {
+        doc1.push_str("V")
+        doc1.push_u64(i)
+        doc1.push_str("=val_")
+        doc1.push_u64(i)
+        doc1.push_byte(0x0Au8)
+    }
+    doc1.push_str("CHAIN=$${V0}-$${V12}-$${V23}\n")
+    // Overwrite V12 and reference again
+    doc1.push_str("V12=updated\n")
+    doc1.push_str("CHAIN2=$${V12}\n")
+
+    let stream: EnvStream = EnvStream.with_capacity(Options.new(), 256u64, 32u64, 1024u64)
+    let d1: [u8] = doc1.view_of()
+    let count1: u64 = 0u64
+    let last_val: str = ""
+    let chain1_val: str = ""
+    while stream.next_span(d1)? is .Some(sp) {
+        let k: [u8] = span_key_bytes(d1, sp)
+        let v: [u8] = stream.span_value_bytes(d1, sp)
+        if std.bytes.eq(k, "CHAIN") {
+            chain1_val = std.bytes.to_str(v) ?? ""
+        }
+        if std.bytes.eq(k, "CHAIN2") {
+            last_val = std.bytes.to_str(v) ?? ""
+        }
+        count1 += 1u64
+    }
+    assert count1 == 27u64
+    assert chain1_val == "val_0-val_12-val_23"
+    assert last_val == "updated"
+
+    // Reset and parse a second doc — V0..V23 from doc1 must NOT leak!
+    stream.reset(Options.new())
+    let d2: str = "FRESH=$${V0}$${V12}ok\n"
+    let sp2: Option<StreamSpan> = stream.next_span(d2)?
+    assert sp2 is .Some(_)
+    if sp2 is .Some(s) {
+        assert std.bytes.eq(stream.span_value_bytes(d2, s), "ok")
+    }
+}
+
+test "env_map_btree_and_iter_full_api" {
+    let m: EnvMap = EnvMap.with_capacity(8u64)
+    assert m.is_empty()
+    assert m.insert_if_absent("A", "1")
+    assert !m.insert_if_absent("A", "2")
+    assert m.get("A")? == "1"
+    m.insert("B", "two words")
+    assert m.len() == 2u64
+    assert m.contains("B")
+    assert m.get_view("B") is .Some(v) && v == "two words"
+
+    let visited: u64 = 0u64
+    m.for_each { _k, _v => visited += 1u64 }
+    assert visited == 2u64
+
+    let s1: str = format_map_to_string(m)?
+    assert s1 == "A=1\nB=\"two words\"\n"
+
+    let bt: std.BTreeMap<str, str> = m.to_btree_map()
+    let s2: str = format_btree_to_string(bt)?
+    assert s2 == "A=1\nB=\"two words\"\n"
+
+    assert m.remove("A") == .Some("1")
+    assert !m.contains("A")
+    assert (try m.get("A")) is .Err(_)
+    m.clear()
+    assert m.is_empty()
+
+    // EnvIter.load_override_into with BOM
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    raw.push_byte(0xEFu8)
+    raw.push_byte(0xBBu8)
+    raw.push_byte(0xBFu8)
+    raw.push_str("X=1\nX=2\n")
+    let it: EnvIter = from_bytes_iter(raw.view_of())
+    let dst: EnvMap = EnvMap.new()
+    dst.insert("X", "0")
+    it.load_override_into(mut dst)?
+    assert dst.get("X")? == "2"
+
+    // EnvIter.next_lookup
+    provide { StaticTestEnv } {
+        let it2: EnvIter = from_str_iter_with("OUT=$${EXT}!\n", Options.new())
+        let first: Option<Entry> = it2.next_lookup()?
+        assert first == .Some(Entry.new("OUT", "from_static!"))
+        assert it2.next_lookup()? is .None
+    }
+}
+
+test "unicode_whitespace_and_alnum_substitution_and_scanner_errors" {
+    // Non-ASCII keys are rejected by `dotenvy 0.15.7` (`is_ascii_alphabetic`),
+    // while `$CAFÉ` in a value scans Unicode `is_alphanumeric()`!
+    assert (try from_str("CAFÉ=1\n")) is .Err(.LineParse { pos: 3u64, .. })
+
+    let base: EnvMap = EnvMap.new()
+    base.insert("CAFÉ", "espresso")
+    let got: Vec<Entry> = from_str_with("DRINK=$$CAFÉ-shot\n", Options.new(), base)?
+    let want: [(str, str); 1] = [("DRINK", "espresso-shot")]
+    assert_entries_eq(got, want)
+
+    // Unicode whitespace (NBSP U+00A0, IDEOGRAPHIC SPACE U+3000) trimmed around key and `=`
+    let ws_src: str = "\u{00A0}KEY\u{3000}=\u{00A0}val\u{3000}\n"
+    let got_ws: Vec<Entry> = from_str(ws_src)?
+    let want_ws: [(str, str); 1] = [("KEY", "val")]
+    assert_entries_eq(got_ws, want_ws)
+
+    // Multiline single-quoted with embedded `#` line
+    let sq_ml: str = "SQ='line1\n# line2\nline3'\n"
+    let got_sq: Vec<Entry> = from_str(sq_ml)?
+    let want_sq: [(str, str); 1] = [("SQ", "line1\n# line2\nline3")]
+    assert_entries_eq(got_sq, want_sq)
+
+    // EnvScanner BufferTooSmall + reset + position
+    let sc: EnvScanner = EnvScanner.new(Options.new())
+    let small_k: [u8; 2] = [0u8; 2]
+    let big_v: [u8; 32] = [0u8; 32]
+    let r_k: Result<Option<ScannedEntry>, Error> = try sc.next_into("LONG_KEY=ok\n", mut small_k, mut big_v)
+    assert r_k is .Err(.BufferTooSmall { needed: 8u64, available: 2u64 })
+    assert sc.position() == 12u64
+
+    sc.reset(Options.new())
+    let big_k: [u8; 32] = [0u8; 32]
+    let small_v: [u8; 2] = [0u8; 2]
+    let r_v: Result<Option<ScannedEntry>, Error> = try sc.next_into("K=longer_val\n", mut big_k, mut small_v)
+    assert r_v is .Err(.BufferTooSmall { needed: 10u64, available: 2u64 })
+}
+

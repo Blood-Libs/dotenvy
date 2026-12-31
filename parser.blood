@@ -1,0 +1,1914 @@
+/// Core `.env` parser achieving 100% behavioral parity with `dotenvy 0.15.7`
+/// (`src/iter.rs` `QuotedLines` + `eval_end_state` and `src/parse.rs`
+/// `LineParser` + `parse_value` + `apply_substitution`).
+///
+/// Provides:
+/// - Zero-copy logical-line splitting (`QuotedLines` 8-state FSM accelerated
+///   with `u8x32`/`u8x16` SIMD scans),
+/// - Zero-allocation streaming scanner ([[EnvScanner]], [[parse_line_into]]),
+/// - Reusable flat-arena streaming parser ([[EnvStream]]) with O(1) reset,
+/// - Lazy allocating iterator ([[EnvIter]]),
+/// - High-level document & map loaders ([[from_str]], [[from_bytes]],
+///   [[load_map]], [[load_map_override]], [[load_btree]], [[parse_line]]).
+namespace dotenvy
+
+// ---------------------------------------------------------------------------
+// QuotedLines 8-State FSM (Exact `dotenvy 0.15.7` `src/iter.rs` Parity)
+// ---------------------------------------------------------------------------
+
+priv const QS_COMPLETE: u8 = 0u8
+priv const QS_ESCAPE: u8 = 1u8
+priv const QS_STRONG_OPEN: u8 = 2u8
+priv const QS_STRONG_OPEN_ESCAPE: u8 = 3u8
+priv const QS_WEAK_OPEN: u8 = 4u8
+priv const QS_WEAK_OPEN_ESCAPE: u8 = 5u8
+priv const QS_COMMENT: u8 = 6u8
+priv const QS_WHITESPACE: u8 = 7u8
+
+priv const SUB_NONE: u8 = 0u8
+priv const SUB_BLOCK: u8 = 1u8
+priv const SUB_ESCAPED_BLOCK: u8 = 2u8
+
+/// Evaluate the end state of physical line slice `phys` (valid UTF-8) starting
+/// from `prev_state`. Returns `(comment_byte_pos, end_state)`; `comment_byte_pos`
+/// is the exact byte index of `#` when `end_state == QS_COMMENT`.
+@inline
+priv fn eval_end_state(prev_state: u8, phys: [u8]) -> (u64, u8) {
+    let n: u64 = phys.len()
+    let st: u8 = prev_state
+    let i: u64 = 0u64
+
+    while i < n {
+        if st == QS_COMPLETE {
+            i = find_quoted_complete_stop(phys, i)
+            if i >= n {
+                return (0u64, QS_COMPLETE)
+            }
+        } else if st == QS_WEAK_OPEN {
+            i = find_any2_simd(phys, i, 0x22u8, 0x5Cu8)
+            if i >= n {
+                return (0u64, QS_WEAK_OPEN)
+            }
+        } else if st == QS_STRONG_OPEN {
+            i = find_any2_simd(phys, i, 0x27u8, 0x5Cu8)
+            if i >= n {
+                return (0u64, QS_STRONG_OPEN)
+            }
+        }
+
+        let b: u8 = phys[i]
+        if b < 128u8 {
+            if st == QS_WHITESPACE {
+                if b == 0x23u8 {
+                    return (i, QS_COMMENT)
+                } else if b == 0x5Cu8 {
+                    st = QS_ESCAPE
+                } else if b == 0x22u8 {
+                    st = QS_WEAK_OPEN
+                } else if b == 0x27u8 {
+                    st = QS_STRONG_OPEN
+                } else {
+                    st = QS_COMPLETE
+                }
+            } else if st == QS_ESCAPE {
+                st = QS_COMPLETE
+            } else if st == QS_COMPLETE {
+                if b == 0x20u8 || b == 0x09u8 || b == 0x0Bu8 || b == 0x0Cu8 {
+                    st = QS_WHITESPACE
+                } else if b == 0x5Cu8 {
+                    st = QS_ESCAPE
+                } else if b == 0x22u8 {
+                    st = QS_WEAK_OPEN
+                } else if b == 0x27u8 {
+                    st = QS_STRONG_OPEN
+                } else {
+                    st = QS_COMPLETE
+                }
+            } else if st == QS_WEAK_OPEN {
+                if b == 0x5Cu8 {
+                    st = QS_WEAK_OPEN_ESCAPE
+                } else if b == 0x22u8 {
+                    st = QS_COMPLETE
+                }
+            } else if st == QS_WEAK_OPEN_ESCAPE {
+                st = QS_WEAK_OPEN
+            } else if st == QS_STRONG_OPEN {
+                if b == 0x5Cu8 {
+                    st = QS_STRONG_OPEN_ESCAPE
+                } else if b == 0x27u8 {
+                    st = QS_COMPLETE
+                }
+            } else {
+                // QS_STRONG_OPEN_ESCAPE
+                st = QS_STRONG_OPEN
+            }
+            i += 1u64
+        } else {
+            match try std.bytes.decode_utf8_at(phys, i) {
+                .Ok(d) => {
+                    if st == QS_WHITESPACE || st == QS_ESCAPE {
+                        st = QS_COMPLETE
+                    } else if st == QS_COMPLETE {
+                        if std.text.is_whitespace(d.c) {
+                            st = QS_WHITESPACE
+                        }
+                    } else if st == QS_WEAK_OPEN_ESCAPE {
+                        st = QS_WEAK_OPEN
+                    } else if st == QS_STRONG_OPEN_ESCAPE {
+                        st = QS_STRONG_OPEN
+                    }
+                    i += d.len
+                },
+                .Err(_) => i += 1u64,
+            }
+        }
+    }
+
+    (0u64, st)
+}
+
+/// Convert a validated UTF-8 byte slice to an owned `str` (only called on cold
+/// error paths or owned `Entry` materialization).
+@inline
+priv fn slice_to_owned_str(bytes: [u8]) -> str {
+    std.bytes.to_str(bytes) ?? ""
+}
+
+/// Slice bounds of one logical line returned by [[next_logical_line]].
+@derive(Copy, Eq)
+priv struct LogicalLine {
+    priv is_eof: bool,
+    priv is_blank: bool,
+    priv start: u64,
+    priv end: u64,
+}
+
+/// Zero-copy equivalent of `dotenvy::iter::QuotedLines::next` over an in-memory
+/// byte slice. Advances `cursor` past consumed physical lines and returns the
+/// exact `[start..end]` slice in `input` without copying bytes.
+priv fn next_logical_line(input: [u8], mut cursor: u64) -> LogicalLine fails { Error } {
+    let n: u64 = input.len()
+    let logical_start: u64 = cursor
+    let cur_state: u8 = QS_COMPLETE
+
+    while true {
+        if cursor >= n {
+            if cur_state == QS_COMPLETE {
+                return LogicalLine { is_eof: true, is_blank: false, start: n, end: n }
+            }
+            let bad: str = slice_to_owned_str(input[logical_start..n])
+            fail .LineParse { line: move bad, pos: n - logical_start }
+        }
+
+        let phys_start: u64 = cursor
+        let nl: u64 = find_newline_simd(input, phys_start)
+        let phys_end: u64 = if nl < n { nl + 1u64 } else { n }
+        let phys: [u8] = input[phys_start..phys_end]
+
+        match try std.bytes.validate_utf8(phys) {
+            .Ok(_) => {},
+            .Err(_) => {
+                cursor = phys_end
+                fail .InvalidUtf8 { pos: phys_start }
+            },
+        }
+        cursor = phys_end
+
+        // Exact `dotenvy`: `if buf.trim_start().starts_with('#') { return Some(Ok("")) }`
+        let whole: [u8] = input[logical_start..phys_end]
+        let ws: u64 = skip_leading_ws(whole, 0u64)
+        if ws < whole.len() && whole[ws] == 0x23u8 {
+            return LogicalLine { is_eof: false, is_blank: true, start: logical_start, end: logical_start }
+        }
+
+        let (comment_pos, next_state): (u64, u8) = eval_end_state(cur_state, phys)
+        cur_state = next_state
+
+        if cur_state == QS_COMPLETE {
+            let logical_end: u64 = phys_end
+            if logical_end > logical_start && input[logical_end - 1u64] == 0x0Au8 {
+                logical_end -= 1u64
+                if logical_end > logical_start && input[logical_end - 1u64] == 0x0Du8 {
+                    logical_end -= 1u64
+                }
+            }
+            return LogicalLine { is_eof: false, is_blank: false, start: logical_start, end: logical_end }
+        } else if cur_state == QS_COMMENT {
+            return LogicalLine {
+                is_eof: false,
+                is_blank: false,
+                start: logical_start,
+                end: phys_start + comment_pos,
+            }
+        }
+    }
+
+    LogicalLine { is_eof: true, is_blank: false, start: n, end: n }
+}
+
+// ---------------------------------------------------------------------------
+// Line Header Parser (Exact `dotenvy 0.15.7` `LineParser` Parity)
+// ---------------------------------------------------------------------------
+
+/// Parsed key and raw value slices of a logical line (all zero-copy offsets
+/// into `line`).
+@derive(Copy, Eq)
+priv struct LineHeader {
+    priv is_empty: bool,
+    priv key_start: u64,
+    priv key_end: u64,
+    priv val_start: u64,
+    priv val_end: u64,
+    priv has_val: bool,
+}
+
+priv const EMPTY_HEADER: LineHeader = LineHeader {
+    is_empty: true,
+    key_start: 0u64,
+    key_end: 0u64,
+    val_start: 0u64,
+    val_end: 0u64,
+    has_val: false,
+}
+
+@inline
+priv fn slice_eq_export(line: [u8], ks: u64, ke: u64) -> bool {
+    if ke - ks != 6u64 {
+        return false
+    }
+    line[ks] == 0x65u8
+        && line[ks + 1u64] == 0x78u8
+        && line[ks + 2u64] == 0x70u8
+        && line[ks + 3u64] == 0x6Fu8
+        && line[ks + 4u64] == 0x72u8
+        && line[ks + 5u64] == 0x74u8
+}
+
+/// Parse key, optional `export` prefix, `=`, and locate the trimmed raw value
+/// slice in `original_line` (valid UTF-8).
+priv fn parse_line_header(original_line: [u8]) -> LineHeader fails { Error } {
+    let trimmed_end: u64 = trim_trailing_ws(original_line, 0u64, original_line.len())
+    let line: [u8] = original_line[0u64..trimmed_end]
+    let pos: u64 = skip_leading_ws(line, 0u64)
+
+    if pos >= trimmed_end || line[pos] == 0x23u8 {
+        return EMPTY_HEADER
+    }
+
+    // parse_key: first byte must be [A-Za-z_]
+    if KEY_START_LUT[line[pos].to_u64()] == 0u8 {
+        fail .LineParse { line: slice_to_owned_str(original_line), pos }
+    }
+    let ks: u64 = pos
+    pos += 1u64
+    while pos < trimmed_end && KEY_REST_LUT[line[pos].to_u64()] != 0u8 {
+        pos += 1u64
+    }
+    let ke: u64 = pos
+    pos = skip_leading_ws(line, pos)
+
+    // Optional `export` prefix or key named `export`
+    if slice_eq_export(line, ks, ke) {
+        if pos < trimmed_end && line[pos] == 0x3Du8 {
+            pos += 1u64
+        } else {
+            if pos >= trimmed_end || KEY_START_LUT[line[pos].to_u64()] == 0u8 {
+                fail .LineParse { line: slice_to_owned_str(original_line), pos }
+            }
+            ks = pos
+            pos += 1u64
+            while pos < trimmed_end && KEY_REST_LUT[line[pos].to_u64()] != 0u8 {
+                pos += 1u64
+            }
+            ke = pos
+            pos = skip_leading_ws(line, pos)
+            if pos >= trimmed_end || line[pos] != 0x3Du8 {
+                fail .LineParse { line: slice_to_owned_str(original_line), pos }
+            }
+            pos += 1u64
+        }
+    } else {
+        if pos >= trimmed_end || line[pos] != 0x3Du8 {
+            fail .LineParse { line: slice_to_owned_str(original_line), pos }
+        }
+        pos += 1u64
+    }
+
+    pos = skip_leading_ws(line, pos)
+    if pos >= trimmed_end || line[pos] == 0x23u8 {
+        return LineHeader {
+            is_empty: false,
+            key_start: ks,
+            key_end: ke,
+            val_start: pos,
+            val_end: pos,
+            has_val: false,
+        }
+    }
+
+    LineHeader {
+        is_empty: false,
+        key_start: ks,
+        key_end: ke,
+        val_start: pos,
+        val_end: trimmed_end,
+        has_val: true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Substitution Resolution Helpers
+// ---------------------------------------------------------------------------
+
+/// Split `${VAR:-default}` or `${VAR-default}` when `default_values` is enabled.
+/// Returns `(var_end, has_default, colon_default, default_start)`.
+@inline
+priv fn split_default_spec(spec: [u8]) -> (u64, bool, bool, u64) {
+    let n: u64 = spec.len()
+    let i: u64 = 0u64
+    while i < n {
+        if spec[i] == 0x2Du8 {
+            if i > 0u64 && spec[i - 1u64] == 0x3Au8 {
+                return (i - 1u64, true, true, i + 1u64)
+            }
+            return (i, true, false, i + 1u64)
+        }
+        i += 1u64
+    }
+    (n, false, false, n)
+}
+
+/// Apply substitution into `out` using only `subs` (no base environment).
+priv fn apply_sub_only(
+    subs: SubTable,
+    raw_name: [u8],
+    default_values: bool,
+    braced: bool,
+    mut out: std.bytes.Bytes,
+) {
+    if raw_name.is_empty() {
+        return
+    }
+    if braced && default_values {
+        let (vend, has_def, colon, def_start): (u64, bool, bool, u64) = split_default_spec(raw_name)
+        if has_def {
+            let vname: [u8] = raw_name[0u64..vend]
+            let hit: SubHit = if vname.is_empty() { SUB_MISS } else { sub_table_lookup(subs, vname) }
+            if hit.found && hit.has_val {
+                if !colon || hit.val_len > 0u64 {
+                    if hit.val_len > 0u64 {
+                        out.push_bytes(sub_table_hit_bytes(subs, hit))
+                    }
+                    return
+                }
+            }
+            let fb: [u8] = raw_name[def_start..raw_name.len()]
+            if !fb.is_empty() {
+                out.push_bytes(fb)
+            }
+            return
+        }
+    }
+    let hit: SubHit = sub_table_lookup(subs, raw_name)
+    if hit.found && hit.has_val && hit.val_len > 0u64 {
+        out.push_bytes(sub_table_hit_bytes(subs, hit))
+    }
+}
+
+/// Apply substitution into `out` checking `base_env` first, then `subs`
+/// (exact `dotenvy 0.15.7` precedence order).
+priv fn apply_sub_with_map(
+    base_env: EnvMap,
+    subs: SubTable,
+    raw_name: [u8],
+    default_values: bool,
+    braced: bool,
+    mut out: std.bytes.Bytes,
+) {
+    if raw_name.is_empty() {
+        return
+    }
+    if braced && default_values {
+        let (vend, has_def, colon, def_start): (u64, bool, bool, u64) = split_default_spec(raw_name)
+        if has_def {
+            let vname: [u8] = raw_name[0u64..vend]
+            if !vname.is_empty() {
+                let ns: str = slice_to_owned_str(vname)
+                if base_env.get_view(ns) is .Some(ev) {
+                    let evb: [u8] = ev
+                    if !colon || !evb.is_empty() {
+                        if !evb.is_empty() {
+                            out.push_bytes(evb)
+                        }
+                        return
+                    }
+                    let fb0: [u8] = raw_name[def_start..raw_name.len()]
+                    if !fb0.is_empty() {
+                        out.push_bytes(fb0)
+                    }
+                    return
+                }
+                let hit: SubHit = sub_table_lookup(subs, vname)
+                if hit.found && hit.has_val {
+                    if !colon || hit.val_len > 0u64 {
+                        if hit.val_len > 0u64 {
+                            out.push_bytes(sub_table_hit_bytes(subs, hit))
+                        }
+                        return
+                    }
+                }
+            }
+            let fb: [u8] = raw_name[def_start..raw_name.len()]
+            if !fb.is_empty() {
+                out.push_bytes(fb)
+            }
+            return
+        }
+    }
+    if !base_env.is_empty() {
+        let ns: str = slice_to_owned_str(raw_name)
+        if base_env.get_view(ns) is .Some(ev) {
+            let evb: [u8] = ev
+            if !evb.is_empty() {
+                out.push_bytes(evb)
+            }
+            return
+        }
+    }
+    let hit: SubHit = sub_table_lookup(subs, raw_name)
+    if hit.found && hit.has_val && hit.val_len > 0u64 {
+        out.push_bytes(sub_table_hit_bytes(subs, hit))
+    }
+}
+
+/// Apply substitution into `out` checking `EnvLookup` service first, then `subs`.
+priv fn apply_sub_with_lookup(
+    subs: SubTable,
+    raw_name: [u8],
+    default_values: bool,
+    braced: bool,
+    mut out: std.bytes.Bytes,
+) needs { EnvLookup } {
+    if raw_name.is_empty() {
+        return
+    }
+    if braced && default_values {
+        let (vend, has_def, colon, def_start): (u64, bool, bool, u64) = split_default_spec(raw_name)
+        if has_def {
+            let vname: [u8] = raw_name[0u64..vend]
+            if !vname.is_empty() {
+                let ns: str = slice_to_owned_str(vname)
+                if EnvLookup.get_var(ns) is .Some(ev) {
+                    let evb: [u8] = ev
+                    if !colon || !evb.is_empty() {
+                        if !evb.is_empty() {
+                            out.push_bytes(evb)
+                        }
+                        return
+                    }
+                    let fb0: [u8] = raw_name[def_start..raw_name.len()]
+                    if !fb0.is_empty() {
+                        out.push_bytes(fb0)
+                    }
+                    return
+                }
+                let hit: SubHit = sub_table_lookup(subs, vname)
+                if hit.found && hit.has_val {
+                    if !colon || hit.val_len > 0u64 {
+                        if hit.val_len > 0u64 {
+                            out.push_bytes(sub_table_hit_bytes(subs, hit))
+                        }
+                        return
+                    }
+                }
+            }
+            let fb: [u8] = raw_name[def_start..raw_name.len()]
+            if !fb.is_empty() {
+                out.push_bytes(fb)
+            }
+            return
+        }
+    }
+    let ns: str = slice_to_owned_str(raw_name)
+    if EnvLookup.get_var(ns) is .Some(ev) {
+        let evb: [u8] = ev
+        if !evb.is_empty() {
+            out.push_bytes(evb)
+        }
+        return
+    }
+    let hit: SubHit = sub_table_lookup(subs, raw_name)
+    if hit.found && hit.has_val && hit.val_len > 0u64 {
+        out.push_bytes(sub_table_hit_bytes(subs, hit))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Value Parser (Exact `dotenvy 0.15.7` `parse_value` Parity + SIMD Fast Paths)
+// ---------------------------------------------------------------------------
+
+/// Advance past Unicode alphanumeric characters starting at `from` in valid UTF-8 `input`.
+@inline
+priv fn scan_alnum_end(input: [u8], from: u64) -> u64 {
+    let n: u64 = input.len()
+    let i: u64 = from
+    while i < n {
+        let b: u8 = input[i]
+        if b < 128u8 {
+            if ASCII_ALNUM_LUT[b.to_u64()] != 0u8 {
+                i += 1u64
+            } else {
+                return i
+            }
+        } else {
+            match try std.bytes.decode_utf8_at(input, i) {
+                .Ok(d) => {
+                    if std.text.is_alphanumeric(d.c) {
+                        i += d.len
+                    } else {
+                        return i
+                    }
+                },
+                .Err(_) => return i,
+            }
+        }
+    }
+    i
+}
+
+/// Fastest `parse_value` path using only file-local `subs` (no `EnvMap` on stack).
+priv fn parse_value_bytes_subs(
+    input: [u8],
+    subs: SubTable,
+    default_values: bool,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    let n: u64 = input.len()
+    let strong_quote: bool = false
+    let weak_quote: bool = false
+    let escaped: bool = false
+    let expecting_end: bool = false
+    let sub_mode: u8 = SUB_NONE
+    let sub_start: u64 = 0u64
+    let i: u64 = 0u64
+
+    while i < n {
+        if expecting_end {
+            let b: u8 = input[i]
+            if b == 0x20u8 || b == 0x09u8 {
+                i += 1u64
+            } else if b == 0x23u8 {
+                break
+            } else {
+                fail .LineParse { line: slice_to_owned_str(input), pos: count_utf8_chars(input, i) }
+            }
+        } else if escaped {
+            let b: u8 = input[i]
+            if b == 0x5Cu8 || b == 0x27u8 || b == 0x22u8 || b == 0x24u8 || b == 0x20u8 {
+                out.push_byte(b)
+            } else if b == 0x6Eu8 {
+                out.push_byte(0x0Au8)
+            } else {
+                fail .LineParse { line: slice_to_owned_str(input), pos: count_utf8_chars(input, i) }
+            }
+            escaped = false
+            i += 1u64
+        } else if strong_quote {
+            let stop: u64 = find_byte_simd(input, i, 0x27u8)
+            if stop > i {
+                out.push_bytes(input[i..stop])
+            }
+            if stop < n {
+                strong_quote = false
+                i = stop + 1u64
+            } else {
+                i = n
+            }
+        } else if sub_mode != SUB_NONE {
+            if sub_mode == SUB_BLOCK {
+                if i == sub_start && input[i] == 0x7Bu8 {
+                    sub_mode = SUB_ESCAPED_BLOCK
+                    sub_start = i + 1u64
+                    i += 1u64
+                } else {
+                    let end_alnum: u64 = scan_alnum_end(input, i)
+                    i = end_alnum
+                    if i < n {
+                        apply_sub_only(subs, input[sub_start..i], default_values, false, mut out)
+                        let b: u8 = input[i]
+                        if b == 0x24u8 {
+                            sub_mode = SUB_BLOCK
+                            sub_start = i + 1u64
+                            i += 1u64
+                        } else {
+                            sub_mode = SUB_NONE
+                            if b < 128u8 {
+                                out.push_byte(b)
+                                i += 1u64
+                            } else {
+                                match try std.bytes.decode_utf8_at(input, i) {
+                                    .Ok(d) => {
+                                        out.push_bytes(input[i..i + d.len])
+                                        i += d.len
+                                    },
+                                    .Err(_) => {
+                                        out.push_byte(b)
+                                        i += 1u64
+                                    },
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let close: u64 = find_byte_simd(input, i, 0x7Du8)
+                if close < n {
+                    apply_sub_only(subs, input[sub_start..close], default_values, true, mut out)
+                    sub_mode = SUB_NONE
+                    i = close + 1u64
+                } else {
+                    i = n
+                }
+            }
+        } else if weak_quote {
+            let stop: u64 = find_any3_simd(input, i, 0x22u8, 0x5Cu8, 0x24u8)
+            if stop > i {
+                out.push_bytes(input[i..stop])
+            }
+            if stop >= n {
+                i = n
+            } else {
+                let b: u8 = input[stop]
+                if b == 0x22u8 {
+                    weak_quote = false
+                } else if b == 0x5Cu8 {
+                    escaped = true
+                } else {
+                    sub_mode = SUB_BLOCK
+                    sub_start = stop + 1u64
+                }
+                i = stop + 1u64
+            }
+        } else {
+            let stop: u64 = find_unquoted_val_stop(input, i)
+            if stop > i {
+                out.push_bytes(input[i..stop])
+            }
+            if stop >= n {
+                i = n
+            } else {
+                let b: u8 = input[stop]
+                if b == 0x27u8 {
+                    strong_quote = true
+                } else if b == 0x22u8 {
+                    weak_quote = true
+                } else if b == 0x5Cu8 {
+                    escaped = true
+                } else if b == 0x24u8 {
+                    sub_mode = SUB_BLOCK
+                    sub_start = stop + 1u64
+                } else {
+                    expecting_end = true
+                }
+                i = stop + 1u64
+            }
+        }
+    }
+
+    if sub_mode == SUB_ESCAPED_BLOCK || strong_quote || weak_quote {
+        fail .LineParse {
+            line: slice_to_owned_str(input),
+            pos: if n == 0u64 { 0u64 } else { n - 1u64 },
+        }
+    }
+
+    if sub_mode == SUB_BLOCK {
+        apply_sub_only(subs, input[sub_start..n], default_values, false, mut out)
+    }
+}
+
+/// Core `parse_value` implementation writing into reusable `out: std.bytes.Bytes`
+/// with a base [[EnvMap]] checked before file-local `subs`.
+priv fn parse_value_bytes_with_map(
+    input: [u8],
+    base_env: EnvMap,
+    subs: SubTable,
+    default_values: bool,
+    mut out: std.bytes.Bytes,
+) fails { Error } {
+    let n: u64 = input.len()
+    let strong_quote: bool = false
+    let weak_quote: bool = false
+    let escaped: bool = false
+    let expecting_end: bool = false
+    let sub_mode: u8 = SUB_NONE
+    let sub_start: u64 = 0u64
+    let i: u64 = 0u64
+
+    while i < n {
+        if expecting_end {
+            let b: u8 = input[i]
+            if b == 0x20u8 || b == 0x09u8 {
+                i += 1u64
+            } else if b == 0x23u8 {
+                break
+            } else {
+                fail .LineParse { line: slice_to_owned_str(input), pos: count_utf8_chars(input, i) }
+            }
+        } else if escaped {
+            let b: u8 = input[i]
+            if b == 0x5Cu8 || b == 0x27u8 || b == 0x22u8 || b == 0x24u8 || b == 0x20u8 {
+                out.push_byte(b)
+            } else if b == 0x6Eu8 {
+                out.push_byte(0x0Au8)
+            } else {
+                fail .LineParse { line: slice_to_owned_str(input), pos: count_utf8_chars(input, i) }
+            }
+            escaped = false
+            i += 1u64
+        } else if strong_quote {
+            let stop: u64 = find_byte_simd(input, i, 0x27u8)
+            if stop > i {
+                out.push_bytes(input[i..stop])
+            }
+            if stop < n {
+                strong_quote = false
+                i = stop + 1u64
+            } else {
+                i = n
+            }
+        } else if sub_mode != SUB_NONE {
+            if sub_mode == SUB_BLOCK {
+                if i == sub_start && input[i] == 0x7Bu8 {
+                    sub_mode = SUB_ESCAPED_BLOCK
+                    sub_start = i + 1u64
+                    i += 1u64
+                } else {
+                    let end_alnum: u64 = scan_alnum_end(input, i)
+                    i = end_alnum
+                    if i < n {
+                        let name: [u8] = input[sub_start..i]
+                        apply_sub_with_map(base_env, subs, name, default_values, false, mut out)
+                        let b: u8 = input[i]
+                        if b == 0x24u8 {
+                            sub_mode = SUB_BLOCK
+                            sub_start = i + 1u64
+                            i += 1u64
+                        } else {
+                            sub_mode = SUB_NONE
+                            if b < 128u8 {
+                                out.push_byte(b)
+                                i += 1u64
+                            } else {
+                                match try std.bytes.decode_utf8_at(input, i) {
+                                    .Ok(d) => {
+                                        out.push_bytes(input[i..i + d.len])
+                                        i += d.len
+                                    },
+                                    .Err(_) => {
+                                        out.push_byte(b)
+                                        i += 1u64
+                                    },
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                // SUB_ESCAPED_BLOCK: scan until '}'
+                let close: u64 = find_byte_simd(input, i, 0x7Du8)
+                if close < n {
+                    let name: [u8] = input[sub_start..close]
+                    apply_sub_with_map(base_env, subs, name, default_values, true, mut out)
+                    sub_mode = SUB_NONE
+                    i = close + 1u64
+                } else {
+                    i = n
+                }
+            }
+        } else if weak_quote {
+            let stop: u64 = find_any3_simd(input, i, 0x22u8, 0x5Cu8, 0x24u8)
+            if stop > i {
+                out.push_bytes(input[i..stop])
+            }
+            if stop >= n {
+                i = n
+            } else {
+                let b: u8 = input[stop]
+                if b == 0x22u8 {
+                    weak_quote = false
+                } else if b == 0x5Cu8 {
+                    escaped = true
+                } else {
+                    // '$'
+                    sub_mode = SUB_BLOCK
+                    sub_start = stop + 1u64
+                }
+                i = stop + 1u64
+            }
+        } else {
+            let stop: u64 = find_unquoted_val_stop(input, i)
+            if stop > i {
+                out.push_bytes(input[i..stop])
+            }
+            if stop >= n {
+                i = n
+            } else {
+                let b: u8 = input[stop]
+                if b == 0x27u8 {
+                    strong_quote = true
+                } else if b == 0x22u8 {
+                    weak_quote = true
+                } else if b == 0x5Cu8 {
+                    escaped = true
+                } else if b == 0x24u8 {
+                    sub_mode = SUB_BLOCK
+                    sub_start = stop + 1u64
+                } else {
+                    // ' ' or '\t'
+                    expecting_end = true
+                }
+                i = stop + 1u64
+            }
+        }
+    }
+
+    if sub_mode == SUB_ESCAPED_BLOCK || strong_quote || weak_quote {
+        fail .LineParse {
+            line: slice_to_owned_str(input),
+            pos: if n == 0u64 { 0u64 } else { n - 1u64 },
+        }
+    }
+
+    if sub_mode == SUB_BLOCK {
+        let name: [u8] = input[sub_start..n]
+        apply_sub_with_map(base_env, subs, name, default_values, false, mut out)
+    }
+}
+
+/// Service-backed variant of [[parse_value_bytes_core]] consulting `EnvLookup`.
+priv fn parse_value_bytes_lookup(
+    input: [u8],
+    subs: SubTable,
+    default_values: bool,
+    mut out: std.bytes.Bytes,
+) needs { EnvLookup } fails { Error } {
+    let n: u64 = input.len()
+    let strong_quote: bool = false
+    let weak_quote: bool = false
+    let escaped: bool = false
+    let expecting_end: bool = false
+    let sub_mode: u8 = SUB_NONE
+    let sub_start: u64 = 0u64
+    let i: u64 = 0u64
+
+    while i < n {
+        if expecting_end {
+            let b: u8 = input[i]
+            if b == 0x20u8 || b == 0x09u8 {
+                i += 1u64
+            } else if b == 0x23u8 {
+                break
+            } else {
+                fail .LineParse { line: slice_to_owned_str(input), pos: count_utf8_chars(input, i) }
+            }
+        } else if escaped {
+            let b: u8 = input[i]
+            if b == 0x5Cu8 || b == 0x27u8 || b == 0x22u8 || b == 0x24u8 || b == 0x20u8 {
+                out.push_byte(b)
+            } else if b == 0x6Eu8 {
+                out.push_byte(0x0Au8)
+            } else {
+                fail .LineParse { line: slice_to_owned_str(input), pos: count_utf8_chars(input, i) }
+            }
+            escaped = false
+            i += 1u64
+        } else if strong_quote {
+            let stop: u64 = find_byte_simd(input, i, 0x27u8)
+            if stop > i {
+                out.push_bytes(input[i..stop])
+            }
+            if stop < n {
+                strong_quote = false
+                i = stop + 1u64
+            } else {
+                i = n
+            }
+        } else if sub_mode != SUB_NONE {
+            if sub_mode == SUB_BLOCK {
+                if i == sub_start && input[i] == 0x7Bu8 {
+                    sub_mode = SUB_ESCAPED_BLOCK
+                    sub_start = i + 1u64
+                    i += 1u64
+                } else {
+                    let end_alnum: u64 = scan_alnum_end(input, i)
+                    i = end_alnum
+                    if i < n {
+                        let name: [u8] = input[sub_start..i]
+                        apply_sub_with_lookup(subs, name, default_values, false, mut out)
+                        let b: u8 = input[i]
+                        if b == 0x24u8 {
+                            sub_mode = SUB_BLOCK
+                            sub_start = i + 1u64
+                            i += 1u64
+                        } else {
+                            sub_mode = SUB_NONE
+                            if b < 128u8 {
+                                out.push_byte(b)
+                                i += 1u64
+                            } else {
+                                match try std.bytes.decode_utf8_at(input, i) {
+                                    .Ok(d) => {
+                                        out.push_bytes(input[i..i + d.len])
+                                        i += d.len
+                                    },
+                                    .Err(_) => {
+                                        out.push_byte(b)
+                                        i += 1u64
+                                    },
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let close: u64 = find_byte_simd(input, i, 0x7Du8)
+                if close < n {
+                    let name: [u8] = input[sub_start..close]
+                    apply_sub_with_lookup(subs, name, default_values, true, mut out)
+                    sub_mode = SUB_NONE
+                    i = close + 1u64
+                } else {
+                    i = n
+                }
+            }
+        } else if weak_quote {
+            let stop: u64 = find_any3_simd(input, i, 0x22u8, 0x5Cu8, 0x24u8)
+            if stop > i {
+                out.push_bytes(input[i..stop])
+            }
+            if stop >= n {
+                i = n
+            } else {
+                let b: u8 = input[stop]
+                if b == 0x22u8 {
+                    weak_quote = false
+                } else if b == 0x5Cu8 {
+                    escaped = true
+                } else {
+                    sub_mode = SUB_BLOCK
+                    sub_start = stop + 1u64
+                }
+                i = stop + 1u64
+            }
+        } else {
+            let stop: u64 = find_unquoted_val_stop(input, i)
+            if stop > i {
+                out.push_bytes(input[i..stop])
+            }
+            if stop >= n {
+                i = n
+            } else {
+                let b: u8 = input[stop]
+                if b == 0x27u8 {
+                    strong_quote = true
+                } else if b == 0x22u8 {
+                    weak_quote = true
+                } else if b == 0x5Cu8 {
+                    escaped = true
+                } else if b == 0x24u8 {
+                    sub_mode = SUB_BLOCK
+                    sub_start = stop + 1u64
+                } else {
+                    expecting_end = true
+                }
+                i = stop + 1u64
+            }
+        }
+    }
+
+    if sub_mode == SUB_ESCAPED_BLOCK || strong_quote || weak_quote {
+        fail .LineParse {
+            line: slice_to_owned_str(input),
+            pos: if n == 0u64 { 0u64 } else { n - 1u64 },
+        }
+    }
+
+    if sub_mode == SUB_BLOCK {
+        let name: [u8] = input[sub_start..n]
+        apply_sub_with_lookup(subs, name, default_values, false, mut out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Fixed-Buffer Value Parser & Streaming Scanner
+// ---------------------------------------------------------------------------
+
+@inline
+priv fn push_buf_byte(mut dst: [u8], mut w: u64, b: u8) fails { Error } {
+    if w >= dst.len() {
+        fail .BufferTooSmall { needed: w + 1u64, available: dst.len() }
+    }
+    dst[w] = b
+    w += 1u64
+}
+
+@inline
+priv fn push_buf_slice(mut dst: [u8], mut w: u64, src: [u8]) fails { Error } {
+    let sn: u64 = src.len()
+    if sn == 0u64 {
+        return
+    }
+    if w + sn > dst.len() {
+        fail .BufferTooSmall { needed: w + sn, available: dst.len() }
+    }
+    copy_bytes(src, 0u64, mut dst, w, sn)
+    w += sn
+}
+
+/// Zero-allocation value parser writing decoded bytes into caller-supplied
+/// `val_buf` (no variable lookup table; undefined `$VAR` resolves to `""`,
+/// and `${VAR:-default}` / `${VAR-default}` resolve to `default` when
+/// `default_values` is `true`).
+priv fn parse_value_into_buf(
+    input: [u8],
+    default_values: bool,
+    mut val_buf: [u8],
+) -> u64 fails { Error } {
+    let n: u64 = input.len()
+    let w: u64 = 0u64
+    let strong_quote: bool = false
+    let weak_quote: bool = false
+    let escaped: bool = false
+    let expecting_end: bool = false
+    let sub_mode: u8 = SUB_NONE
+    let sub_start: u64 = 0u64
+    let i: u64 = 0u64
+
+    while i < n {
+        if expecting_end {
+            let b: u8 = input[i]
+            if b == 0x20u8 || b == 0x09u8 {
+                i += 1u64
+            } else if b == 0x23u8 {
+                break
+            } else {
+                fail .LineParse { line: slice_to_owned_str(input), pos: count_utf8_chars(input, i) }
+            }
+        } else if escaped {
+            let b: u8 = input[i]
+            if b == 0x5Cu8 || b == 0x27u8 || b == 0x22u8 || b == 0x24u8 || b == 0x20u8 {
+                push_buf_byte(mut val_buf, mut w, b)?
+            } else if b == 0x6Eu8 {
+                push_buf_byte(mut val_buf, mut w, 0x0Au8)?
+            } else {
+                fail .LineParse { line: slice_to_owned_str(input), pos: count_utf8_chars(input, i) }
+            }
+            escaped = false
+            i += 1u64
+        } else if strong_quote {
+            let stop: u64 = find_byte_simd(input, i, 0x27u8)
+            if stop > i {
+                push_buf_slice(mut val_buf, mut w, input[i..stop])?
+            }
+            if stop < n {
+                strong_quote = false
+                i = stop + 1u64
+            } else {
+                i = n
+            }
+        } else if sub_mode != SUB_NONE {
+            if sub_mode == SUB_BLOCK {
+                if i == sub_start && input[i] == 0x7Bu8 {
+                    sub_mode = SUB_ESCAPED_BLOCK
+                    sub_start = i + 1u64
+                    i += 1u64
+                } else {
+                    let end_alnum: u64 = scan_alnum_end(input, i)
+                    i = end_alnum
+                    if i < n {
+                        let b: u8 = input[i]
+                        if b == 0x24u8 {
+                            sub_mode = SUB_BLOCK
+                            sub_start = i + 1u64
+                            i += 1u64
+                        } else {
+                            sub_mode = SUB_NONE
+                            if b < 128u8 {
+                                push_buf_byte(mut val_buf, mut w, b)?
+                                i += 1u64
+                            } else {
+                                match try std.bytes.decode_utf8_at(input, i) {
+                                    .Ok(d) => {
+                                        push_buf_slice(mut val_buf, mut w, input[i..i + d.len])?
+                                        i += d.len
+                                    },
+                                    .Err(_) => {
+                                        push_buf_byte(mut val_buf, mut w, b)?
+                                        i += 1u64
+                                    },
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let close: u64 = find_byte_simd(input, i, 0x7Du8)
+                if close < n {
+                    if default_values {
+                        let spec: [u8] = input[sub_start..close]
+                        let (_ve, has_def, _col, def_start): (u64, bool, bool, u64) = split_default_spec(spec)
+                        if has_def {
+                            push_buf_slice(mut val_buf, mut w, spec[def_start..spec.len()])?
+                        }
+                    }
+                    sub_mode = SUB_NONE
+                    i = close + 1u64
+                } else {
+                    i = n
+                }
+            }
+        } else if weak_quote {
+            let stop: u64 = find_any3_simd(input, i, 0x22u8, 0x5Cu8, 0x24u8)
+            if stop > i {
+                push_buf_slice(mut val_buf, mut w, input[i..stop])?
+            }
+            if stop >= n {
+                i = n
+            } else {
+                let b: u8 = input[stop]
+                if b == 0x22u8 {
+                    weak_quote = false
+                } else if b == 0x5Cu8 {
+                    escaped = true
+                } else {
+                    sub_mode = SUB_BLOCK
+                    sub_start = stop + 1u64
+                }
+                i = stop + 1u64
+            }
+        } else {
+            let stop: u64 = find_unquoted_val_stop(input, i)
+            if stop > i {
+                push_buf_slice(mut val_buf, mut w, input[i..stop])?
+            }
+            if stop >= n {
+                i = n
+            } else {
+                let b: u8 = input[stop]
+                if b == 0x27u8 {
+                    strong_quote = true
+                } else if b == 0x22u8 {
+                    weak_quote = true
+                } else if b == 0x5Cu8 {
+                    escaped = true
+                } else if b == 0x24u8 {
+                    sub_mode = SUB_BLOCK
+                    sub_start = stop + 1u64
+                } else {
+                    expecting_end = true
+                }
+                i = stop + 1u64
+            }
+        }
+    }
+
+    if sub_mode == SUB_ESCAPED_BLOCK || strong_quote || weak_quote {
+        fail .LineParse {
+            line: slice_to_owned_str(input),
+            pos: if n == 0u64 { 0u64 } else { n - 1u64 },
+        }
+    }
+    w
+}
+
+/// Parse one logical `.env` line into caller-owned `key_buf` and `val_buf`
+/// with zero heap allocations on valid input.
+pub fn parse_line_into(
+    line: [u8],
+    mut key_buf: [u8],
+    mut val_buf: [u8],
+) -> Option<ScannedEntry> fails { Error } {
+    parse_line_into_with(line, Options.new(), mut key_buf, mut val_buf)?
+}
+
+/// Parse one logical `.env` line into caller-owned `key_buf` and `val_buf`
+/// using explicit [[Options]] (zero heap allocations on valid input).
+pub fn parse_line_into_with(
+    line: [u8],
+    opts: Options,
+    mut key_buf: [u8],
+    mut val_buf: [u8],
+) -> Option<ScannedEntry> fails { Error } {
+    match try std.bytes.validate_utf8(line) {
+        .Ok(_) => {},
+        .Err(_) => fail .InvalidUtf8 { pos: 0u64 },
+    }
+    let hdr: LineHeader = parse_line_header(line)?
+    if hdr.is_empty {
+        return .None
+    }
+    let klen: u64 = hdr.key_end - hdr.key_start
+    if klen > key_buf.len() {
+        fail .BufferTooSmall { needed: klen, available: key_buf.len() }
+    }
+    copy_bytes(line, hdr.key_start, mut key_buf, 0u64, klen)
+    if !hdr.has_val {
+        return .Some(ScannedEntry { key_len: klen, val_len: 0u64 })
+    }
+    let vlen: u64 = parse_value_into_buf(line[hdr.val_start..hdr.val_end], opts.default_values, mut val_buf)?
+    .Some(ScannedEntry { key_len: klen, val_len: vlen })
+}
+
+/// Zero-allocation streaming `.env` scanner over an in-memory `[u8]` buffer.
+///
+/// Handles BOM stripping (per [[Options]]), multiline single/double-quoted
+/// entries, inline comments, `export` prefixes, escapes, and UTF-8 validation
+/// with zero heap allocations on valid input.
+@derive(Copy, Eq, Show)
+pub struct EnvScanner {
+    priv opts: Options,
+    priv cursor: u64,
+    priv started: bool,
+}
+
+/// Construct a new [[EnvScanner]] with the given [[Options]].
+@inline
+pub fn EnvScanner.new(opts: Options) -> EnvScanner {
+    EnvScanner { opts, cursor: 0u64, started: false }
+}
+
+/// Reset `sc` to the beginning of a new document.
+@inline
+pub fn EnvScanner.reset(mut sc: EnvScanner, opts: Options) {
+    sc.opts = opts
+    sc.cursor = 0u64
+    sc.started = false
+}
+
+/// Current byte offset within the scanned input.
+@inline
+pub fn EnvScanner.position(sc: EnvScanner) -> u64 {
+    sc.cursor
+}
+
+/// Scan the next `(key, value)` entry from `input` into `key_buf` and `val_buf`
+/// without heap allocation. Returns `.None` at EOF; continues past per-line
+/// errors on subsequent calls.
+pub fn EnvScanner.next_into(
+    mut sc: EnvScanner,
+    input: [u8],
+    mut key_buf: [u8],
+    mut val_buf: [u8],
+) -> Option<ScannedEntry> fails { Error } {
+    if !sc.started {
+        sc.started = true
+        if sc.opts.strip_bom
+            && input.len() >= 3u64
+            && input[0u64] == 0xEFu8
+            && input[1u64] == 0xBBu8
+            && input[2u64] == 0xBFu8
+        {
+            sc.cursor = 3u64
+        }
+    }
+
+    while true {
+        let ll: LogicalLine = next_logical_line(input, mut sc.cursor)?
+        if ll.is_eof {
+            return .None
+        }
+        if ll.is_blank || ll.start == ll.end {
+            // Skip blank or full-line comment
+        } else {
+            let line: [u8] = input[ll.start..ll.end]
+            let hdr: LineHeader = parse_line_header(line)?
+            if !hdr.is_empty {
+                let klen: u64 = hdr.key_end - hdr.key_start
+                if klen > key_buf.len() {
+                    fail .BufferTooSmall { needed: klen, available: key_buf.len() }
+                }
+                copy_bytes(line, hdr.key_start, mut key_buf, 0u64, klen)
+                if !hdr.has_val {
+                    return .Some(ScannedEntry { key_len: klen, val_len: 0u64 })
+                }
+                let vlen: u64 = parse_value_into_buf(
+                    line[hdr.val_start..hdr.val_end],
+                    sc.opts.default_values,
+                    mut val_buf,
+                )?
+                return .Some(ScannedEntry { key_len: klen, val_len: vlen })
+            }
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Reusable High-Performance Arena Stream (`EnvStream`)
+// ---------------------------------------------------------------------------
+
+/// Zero-copy span descriptor returned by [[EnvStream.next_span]] /
+/// [[EnvStream.next_span_with_env]] / [[EnvStream.next_span_lookup]].
+///
+/// - The key slice is always `input[key_start..key_end]`.
+/// - When `val_in_input` is `true`, the value slice is directly
+///   `input[val_start..val_end]` (zero copy!).
+/// - Otherwise the value slice is `stream.val_bytes()[0..val_end]`.
+@derive(Copy, Eq, Show)
+pub struct StreamSpan {
+    pub key_start: u64,
+    pub key_end: u64,
+    pub val_start: u64,
+    pub val_end: u64,
+    pub val_in_input: bool,
+}
+
+/// Reusable streaming `.env` parser with full `$VAR` / `${VAR}` substitution,
+/// O(1) reset across documents, zero-copy key and plain-value slices, and
+/// steady-state zero-allocation execution.
+pub struct EnvStream {
+    priv opts: Options,
+    priv cursor: u64,
+    priv started: bool,
+    priv val_buf: std.bytes.Bytes,
+    priv subs: SubTable,
+}
+
+/// Create a new [[EnvStream]] with default empty capacity.
+@inline
+pub fn EnvStream.new(opts: Options) -> EnvStream {
+    EnvStream {
+        opts,
+        cursor: 0u64,
+        started: false,
+        val_buf: std.bytes.Bytes.new(),
+        subs: sub_table_new(),
+    }
+}
+
+/// Create a pre-sized [[EnvStream]] for steady-state zero-allocation reuse.
+pub fn EnvStream.with_capacity(
+    opts: Options,
+    val_cap: u64,
+    sub_entries_cap: u64,
+    sub_arena_cap: u64,
+) -> EnvStream {
+    EnvStream {
+        opts,
+        cursor: 0u64,
+        started: false,
+        val_buf: std.bytes.Bytes.with_capacity(val_cap),
+        subs: sub_table_with_capacity(sub_entries_cap, sub_arena_cap),
+    }
+}
+
+/// Reset `s` in O(1) for a new document while retaining all buffer capacity.
+@inline
+pub fn EnvStream.reset(mut s: EnvStream, opts: Options) {
+    s.opts = opts
+    s.cursor = 0u64
+    s.started = false
+    s.val_buf.clear()
+    sub_table_clear(mut s.subs)
+}
+
+/// Borrow the decoded value buffer slice for a [[StreamSpan]] whose
+/// `val_in_input` is `false`.
+@inline
+pub fn EnvStream.val_buf_view(s: EnvStream) -> [u8] {
+    s.val_buf.view_of()
+}
+
+/// Return the decoded value bytes for `span` (borrowed from `input` when
+/// `span.val_in_input` is `true`, or from `s`'s scratch buffer otherwise).
+@inline
+pub fn EnvStream.span_value_bytes(s: EnvStream, input: [u8], span: StreamSpan) -> [u8] {
+    if span.val_in_input {
+        input[span.val_start..span.val_end]
+    } else {
+        s.val_buf.view_of()[0u64..span.val_end]
+    }
+}
+
+/// Return the key bytes for `span` (always borrowed directly from `input`).
+@inline
+pub fn span_key_bytes(input: [u8], span: StreamSpan) -> [u8] {
+    input[span.key_start..span.key_end]
+}
+
+@inline
+priv fn EnvStream.maybe_strip_bom(mut s: EnvStream, input: [u8]) {
+    if !s.started {
+        s.started = true
+        if s.opts.strip_bom
+            && input.len() >= 3u64
+            && input[0u64] == 0xEFu8
+            && input[1u64] == 0xBBu8
+            && input[2u64] == 0xBFu8
+        {
+            s.cursor = 3u64
+        }
+    }
+}
+
+/// Advance `s` to the next `(key, value)` entry in `input` using file-local
+/// substitution (no external base environment).
+///
+/// Exact `dotenvy::Iter::next` semantics: continues after per-line errors.
+pub fn EnvStream.next_span(mut s: EnvStream, input: [u8]) -> Option<StreamSpan> fails { Error } {
+    s.maybe_strip_bom(input)
+    while true {
+        let ll: LogicalLine = next_logical_line(input, mut s.cursor)?
+        if ll.is_eof {
+            return .None
+        }
+        if !ll.is_blank && ll.start < ll.end {
+            let line: [u8] = input[ll.start..ll.end]
+            let hdr: LineHeader = parse_line_header(line)?
+            if !hdr.is_empty {
+                let ks: u64 = ll.start + hdr.key_start
+                let ke: u64 = ll.start + hdr.key_end
+                let key_slice: [u8] = input[ks..ke]
+                if !hdr.has_val {
+                    sub_table_insert(mut s.subs, key_slice, [], false)
+                    return .Some(StreamSpan {
+                        key_start: ks,
+                        key_end: ke,
+                        val_start: 0u64,
+                        val_end: 0u64,
+                        val_in_input: true,
+                    })
+                }
+                let raw_val: [u8] = line[hdr.val_start..hdr.val_end]
+                // Zero-copy fast path: plain unquoted value without spaces, quotes, escapes, or '$'
+                let stop: u64 = find_unquoted_val_stop(raw_val, 0u64)
+                if stop == raw_val.len() {
+                    let vs: u64 = ll.start + hdr.val_start
+                    let ve: u64 = ll.start + hdr.val_end
+                    sub_table_insert(mut s.subs, key_slice, raw_val, true)
+                    return .Some(StreamSpan {
+                        key_start: ks,
+                        key_end: ke,
+                        val_start: vs,
+                        val_end: ve,
+                        val_in_input: true,
+                    })
+                }
+                s.val_buf.clear()
+                parse_value_bytes_subs(raw_val, s.subs, s.opts.default_values, mut s.val_buf)?
+                let vlen: u64 = s.val_buf.len()
+                sub_table_insert(mut s.subs, key_slice, s.val_buf.view_of()[0u64..vlen], true)
+                return .Some(StreamSpan {
+                    key_start: ks,
+                    key_end: ke,
+                    val_start: 0u64,
+                    val_end: vlen,
+                    val_in_input: false,
+                })
+            }
+        }
+    }
+    .None
+}
+
+/// Advance `s` to the next `(key, value)` entry in `input`, resolving `$VAR`
+/// against `base_env` first and previously parsed keys in `s` second.
+pub fn EnvStream.next_span_with_env(
+    mut s: EnvStream,
+    input: [u8],
+    base_env: EnvMap,
+) -> Option<StreamSpan> fails { Error } {
+    s.maybe_strip_bom(input)
+    while true {
+        let ll: LogicalLine = next_logical_line(input, mut s.cursor)?
+        if ll.is_eof {
+            return .None
+        }
+        if !ll.is_blank && ll.start < ll.end {
+            let line: [u8] = input[ll.start..ll.end]
+            let hdr: LineHeader = parse_line_header(line)?
+            if !hdr.is_empty {
+                let ks: u64 = ll.start + hdr.key_start
+                let ke: u64 = ll.start + hdr.key_end
+                let key_slice: [u8] = input[ks..ke]
+                if !hdr.has_val {
+                    sub_table_insert(mut s.subs, key_slice, [], false)
+                    return .Some(StreamSpan {
+                        key_start: ks,
+                        key_end: ke,
+                        val_start: 0u64,
+                        val_end: 0u64,
+                        val_in_input: true,
+                    })
+                }
+                let raw_val: [u8] = line[hdr.val_start..hdr.val_end]
+                let stop: u64 = find_unquoted_val_stop(raw_val, 0u64)
+                if stop == raw_val.len() {
+                    let vs: u64 = ll.start + hdr.val_start
+                    let ve: u64 = ll.start + hdr.val_end
+                    sub_table_insert(mut s.subs, key_slice, raw_val, true)
+                    return .Some(StreamSpan {
+                        key_start: ks,
+                        key_end: ke,
+                        val_start: vs,
+                        val_end: ve,
+                        val_in_input: true,
+                    })
+                }
+                s.val_buf.clear()
+                parse_value_bytes_with_map(raw_val, base_env, s.subs, s.opts.default_values, mut s.val_buf)?
+                let vlen: u64 = s.val_buf.len()
+                sub_table_insert(mut s.subs, key_slice, s.val_buf.view_of()[0u64..vlen], true)
+                return .Some(StreamSpan {
+                    key_start: ks,
+                    key_end: ke,
+                    val_start: 0u64,
+                    val_end: vlen,
+                    val_in_input: false,
+                })
+            }
+        }
+    }
+    .None
+}
+
+/// Advance `s` to the next `(key, value)` entry in `input`, resolving `$VAR`
+/// via the pure [[EnvLookup]] service first and previously parsed keys second.
+pub fn EnvStream.next_span_lookup(
+    mut s: EnvStream,
+    input: [u8],
+) -> Option<StreamSpan> needs { EnvLookup } fails { Error } {
+    s.maybe_strip_bom(input)
+    while true {
+        let ll: LogicalLine = next_logical_line(input, mut s.cursor)?
+        if ll.is_eof {
+            return .None
+        }
+        if !ll.is_blank && ll.start < ll.end {
+            let line: [u8] = input[ll.start..ll.end]
+            let hdr: LineHeader = parse_line_header(line)?
+            if !hdr.is_empty {
+                let ks: u64 = ll.start + hdr.key_start
+                let ke: u64 = ll.start + hdr.key_end
+                let key_slice: [u8] = input[ks..ke]
+                if !hdr.has_val {
+                    sub_table_insert(mut s.subs, key_slice, [], false)
+                    return .Some(StreamSpan {
+                        key_start: ks,
+                        key_end: ke,
+                        val_start: 0u64,
+                        val_end: 0u64,
+                        val_in_input: true,
+                    })
+                }
+                let raw_val: [u8] = line[hdr.val_start..hdr.val_end]
+                let stop: u64 = find_unquoted_val_stop(raw_val, 0u64)
+                if stop == raw_val.len() {
+                    let vs: u64 = ll.start + hdr.val_start
+                    let ve: u64 = ll.start + hdr.val_end
+                    sub_table_insert(mut s.subs, key_slice, raw_val, true)
+                    return .Some(StreamSpan {
+                        key_start: ks,
+                        key_end: ke,
+                        val_start: vs,
+                        val_end: ve,
+                        val_in_input: true,
+                    })
+                }
+                s.val_buf.clear()
+                parse_value_bytes_lookup(raw_val, s.subs, s.opts.default_values, mut s.val_buf)?
+                let vlen: u64 = s.val_buf.len()
+                sub_table_insert(mut s.subs, key_slice, s.val_buf.view_of()[0u64..vlen], true)
+                return .Some(StreamSpan {
+                    key_start: ks,
+                    key_end: ke,
+                    val_start: 0u64,
+                    val_end: vlen,
+                    val_in_input: false,
+                })
+            }
+        }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// High-Level Lazy Iterator (`EnvIter`)
+// ---------------------------------------------------------------------------
+
+/// Lazy iterator over a `.env` byte buffer mirroring `dotenvy::Iter`.
+///
+/// Created via [[from_str_iter]] / [[from_bytes_iter]] (defaulting to
+/// `Options.raw()` to mirror `dotenvy::from_read_iter`) or
+/// [[from_str_iter_with]] / [[from_bytes_iter_with]].
+pub struct EnvIter {
+    priv input: Vec<u8>,
+    priv stream: EnvStream,
+}
+
+/// Construct an [[EnvIter]] from raw bytes with explicit [[Options]].
+pub fn EnvIter.from_bytes_with(input: [u8], opts: Options) -> EnvIter {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(input.len())
+    buf.push_bytes(input)
+    EnvIter { input: buf.into_vec(), stream: EnvStream.new(opts) }
+}
+
+/// Construct an [[EnvIter]] from a string with explicit [[Options]].
+pub fn EnvIter.from_str_with(input: str, opts: Options) -> EnvIter {
+    let b: [u8] = input
+    EnvIter.from_bytes_with(b, opts)
+}
+
+/// Yield the next [[Entry]] using file-local variable substitution.
+pub fn EnvIter.next(mut it: EnvIter) -> Option<Entry> fails { Error } {
+    let sl: [u8] = it.input.view_of()
+    match it.stream.next_span(sl)? {
+        .Some(sp) => {
+            let k: str = slice_to_owned_str(span_key_bytes(sl, sp))
+            let v: str = slice_to_owned_str(it.stream.span_value_bytes(sl, sp))
+            .Some(Entry { key: move k, value: move v })
+        },
+        .None => .None,
+    }
+}
+
+/// Yield the next [[Entry]], resolving variables against `base_env` first.
+pub fn EnvIter.next_with_env(mut it: EnvIter, base_env: EnvMap) -> Option<Entry> fails { Error } {
+    let sl: [u8] = it.input.view_of()
+    match it.stream.next_span_with_env(sl, base_env)? {
+        .Some(sp) => {
+            let k: str = slice_to_owned_str(span_key_bytes(sl, sp))
+            let v: str = slice_to_owned_str(it.stream.span_value_bytes(sl, sp))
+            .Some(Entry { key: move k, value: move v })
+        },
+        .None => .None,
+    }
+}
+
+/// Yield the next [[Entry]], resolving variables via the pure [[EnvLookup]] service.
+pub fn EnvIter.next_lookup(mut it: EnvIter) -> Option<Entry> needs { EnvLookup } fails { Error } {
+    let sl: [u8] = it.input.view_of()
+    match it.stream.next_span_lookup(sl)? {
+        .Some(sp) => {
+            let k: str = slice_to_owned_str(span_key_bytes(sl, sp))
+            let v: str = slice_to_owned_str(it.stream.span_value_bytes(sl, sp))
+            .Some(Entry { key: move k, value: move v })
+        },
+        .None => .None,
+    }
+}
+
+/// Load all entries from `it` into `env`, stripping leading BOM and preserving
+/// existing keys (first occurrence wins), mirroring `dotenvy::Iter::load`.
+pub fn EnvIter.load_into(mut it: EnvIter, mut env: EnvMap) fails { Error } {
+    it.stream.opts = it.stream.opts.with_strip_bom(true)
+    while true {
+        match it.next_with_env(env)? {
+            .Some(e) => {
+                let _ = env.insert_if_absent(move e.key, move e.value)
+            },
+            .None => return,
+        }
+    }
+}
+
+/// Load all entries from `it` into `env`, stripping leading BOM and overriding
+/// existing keys (last occurrence wins), mirroring `dotenvy::Iter::load_override`.
+pub fn EnvIter.load_override_into(mut it: EnvIter, mut env: EnvMap) fails { Error } {
+    it.stream.opts = it.stream.opts.with_strip_bom(true)
+    while true {
+        match it.next_with_env(env)? {
+            .Some(e) => {
+                env.insert(move e.key, move e.value)
+            },
+            .None => return,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public High-Level Parsing & Loading Functions
+// ---------------------------------------------------------------------------
+
+/// Create an [[EnvIter]] over `input` with raw `dotenvy::from_read_iter`
+/// options (`strip_bom: false`).
+pub fn from_str_iter(input: str) -> EnvIter {
+    EnvIter.from_str_with(input, Options.raw())
+}
+
+/// Create an [[EnvIter]] over `input` with raw `dotenvy::from_read_iter`
+/// options (`strip_bom: false`).
+pub fn from_bytes_iter(input: [u8]) -> EnvIter {
+    EnvIter.from_bytes_with(input, Options.raw())
+}
+
+/// Create an [[EnvIter]] over `input` with explicit [[Options]].
+pub fn from_str_iter_with(input: str, opts: Options) -> EnvIter {
+    EnvIter.from_str_with(input, opts)
+}
+
+/// Create an [[EnvIter]] over `input` with explicit [[Options]].
+pub fn from_bytes_iter_with(input: [u8], opts: Options) -> EnvIter {
+    EnvIter.from_bytes_with(input, opts)
+}
+
+/// Parse an entire `.env` document from raw bytes with default [[Options]]
+/// (BOM stripping enabled, exact `dotenvy 0.15.7` substitution).
+pub fn from_bytes(input: [u8]) -> Vec<Entry> fails { Error } {
+    let stream: EnvStream = EnvStream.new(Options.new())
+    let out: Vec<Entry> = Vec.new()
+    while true {
+        match stream.next_span(input)? {
+            .Some(sp) => {
+                let k: str = slice_to_owned_str(span_key_bytes(input, sp))
+                let v: str = slice_to_owned_str(stream.span_value_bytes(input, sp))
+                out.push(Entry { key: move k, value: move v })
+            },
+            .None => return out,
+        }
+    }
+    out
+}
+
+/// Parse an entire `.env` document from a UTF-8 string with default [[Options]].
+pub fn from_str(input: str) -> Vec<Entry> fails { Error } {
+    let b: [u8] = input
+    from_bytes(b)?
+}
+
+/// Parse an entire `.env` document from raw bytes with explicit [[Options]]
+/// and a base [[EnvMap]] for variable substitution.
+pub fn from_bytes_with(input: [u8], opts: Options, base_env: EnvMap) -> Vec<Entry> fails { Error } {
+    let stream: EnvStream = EnvStream.new(opts)
+    let out: Vec<Entry> = Vec.new()
+    while true {
+        match stream.next_span_with_env(input, base_env)? {
+            .Some(sp) => {
+                let k: str = slice_to_owned_str(span_key_bytes(input, sp))
+                let v: str = slice_to_owned_str(stream.span_value_bytes(input, sp))
+                out.push(Entry { key: move k, value: move v })
+            },
+            .None => return out,
+        }
+    }
+    out
+}
+
+/// Parse an entire `.env` document from a string with explicit [[Options]]
+/// and a base [[EnvMap]].
+pub fn from_str_with(input: str, opts: Options, base_env: EnvMap) -> Vec<Entry> fails { Error } {
+    let b: [u8] = input
+    from_bytes_with(b, opts, base_env)?
+}
+
+/// Parse an entire `.env` document from raw bytes, resolving variable
+/// substitutions through the pure [[EnvLookup]] service.
+pub fn from_bytes_lookup(input: [u8], opts: Options) -> Vec<Entry> needs { EnvLookup } fails { Error } {
+    let stream: EnvStream = EnvStream.new(opts)
+    let out: Vec<Entry> = Vec.new()
+    while true {
+        match stream.next_span_lookup(input)? {
+            .Some(sp) => {
+                let k: str = slice_to_owned_str(span_key_bytes(input, sp))
+                let v: str = slice_to_owned_str(stream.span_value_bytes(input, sp))
+                out.push(Entry { key: move k, value: move v })
+            },
+            .None => return out,
+        }
+    }
+    out
+}
+
+/// Parse an entire `.env` document from a string via the pure [[EnvLookup]] service.
+pub fn from_str_lookup(input: str, opts: Options) -> Vec<Entry> needs { EnvLookup } fails { Error } {
+    let b: [u8] = input
+    from_bytes_lookup(b, opts)?
+}
+
+/// Parse a single logical `.env` line, updating `subs` with the parsed entry
+/// (exact mirror of `dotenvy::parse::parse_line`).
+pub fn parse_line(line: str, mut subs: EnvMap) -> Option<Entry> fails { Error } {
+    let empty_base: EnvMap = EnvMap.new()
+    parse_line_with(line, Options.new(), empty_base, mut subs)?
+}
+
+/// Parse a single logical `.env` line with explicit [[Options]], `base_env`,
+/// and mutable file-local substitution map `subs`.
+pub fn parse_line_with(
+    line: str,
+    opts: Options,
+    base_env: EnvMap,
+    mut subs: EnvMap,
+) -> Option<Entry> fails { Error } {
+    let lb: [u8] = line
+    let hdr: LineHeader = parse_line_header(lb)?
+    if hdr.is_empty {
+        return .None
+    }
+    let key: str = slice_to_owned_str(lb[hdr.key_start..hdr.key_end])
+    if !hdr.has_val {
+        subs.insert(key.clone(), "")
+        return .Some(Entry { key: move key, value: "" })
+    }
+    let raw_val: [u8] = lb[hdr.val_start..hdr.val_end]
+    let stop: u64 = find_unquoted_val_stop(raw_val, 0u64)
+    if stop == raw_val.len() {
+        let val: str = slice_to_owned_str(raw_val)
+        subs.insert(key.clone(), val.clone())
+        return .Some(Entry { key: move key, value: move val })
+    }
+    // Build a temporary SubTable from `subs` only when `$` appears
+    let st: SubTable = sub_table_with_capacity(subs.len(), 0u64)
+    let ks: [str] = subs.keys_view()
+    let vs: [str] = subs.values_view()
+    let idx: u64 = 0u64
+    let kn: u64 = ks.len()
+    while idx < kn {
+        let kb: [u8] = ks[idx]
+        let vb: [u8] = vs[idx]
+        sub_table_insert(mut st, kb, vb, true)
+        idx += 1u64
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw_val.len())
+    parse_value_bytes_with_map(raw_val, base_env, st, opts.default_values, mut out)?
+    let val: str = out.into_str() ?? ""
+    subs.insert(key.clone(), val.clone())
+    .Some(Entry { key: move key, value: move val })
+}
+
+/// Load a `.env` byte slice into `env` (BOM stripped, existing keys preserved,
+/// first duplicate in document wins — exact `dotenvy::from_read` semantics).
+pub fn load_bytes_map(input: [u8], mut env: EnvMap) fails { Error } {
+    let stream: EnvStream = EnvStream.new(Options.new())
+    while true {
+        match stream.next_span_with_env(input, env)? {
+            .Some(sp) => {
+                let k: str = slice_to_owned_str(span_key_bytes(input, sp))
+                let v: str = slice_to_owned_str(stream.span_value_bytes(input, sp))
+                let _ = env.insert_if_absent(move k, move v)
+            },
+            .None => return,
+        }
+    }
+}
+
+/// Load a `.env` string into `env` (existing keys preserved, first wins).
+pub fn load_map(input: str, mut env: EnvMap) fails { Error } {
+    let b: [u8] = input
+    load_bytes_map(b, mut env)?
+}
+
+/// Load a `.env` byte slice into `env`, overriding existing keys (last duplicate
+/// wins — exact `dotenvy::from_read_override` semantics).
+pub fn load_bytes_map_override(input: [u8], mut env: EnvMap) fails { Error } {
+    let stream: EnvStream = EnvStream.new(Options.new())
+    while true {
+        match stream.next_span_with_env(input, env)? {
+            .Some(sp) => {
+                let k: str = slice_to_owned_str(span_key_bytes(input, sp))
+                let v: str = slice_to_owned_str(stream.span_value_bytes(input, sp))
+                env.insert(move k, move v)
+            },
+            .None => return,
+        }
+    }
+}
+
+/// Load a `.env` string into `env`, overriding existing keys (last wins).
+pub fn load_map_override(input: str, mut env: EnvMap) fails { Error } {
+    let b: [u8] = input
+    load_bytes_map_override(b, mut env)?
+}
+
+/// Load a `.env` string into a `std.BTreeMap<str, str>` (existing keys preserved).
+pub fn load_btree(input: str, mut env: std.BTreeMap<str, str>) fails { Error } {
+    let m: EnvMap = EnvMap.with_capacity(env.len())
+    env.for_each { k, v => m.insert(k.clone(), v.clone()) }
+    load_map(input, mut m)?
+    let ks: [str] = m.keys_view()
+    let vs: [str] = m.values_view()
+    let i: u64 = 0u64
+    let n: u64 = ks.len()
+    while i < n {
+        if !env.contains(ks[i]) {
+            let _ = env.insert(ks[i].clone(), vs[i].clone())
+        }
+        i += 1u64
+    }
+}
+
+/// Load a `.env` string into a `std.BTreeMap<str, str>`, overriding existing keys.
+pub fn load_btree_override(input: str, mut env: std.BTreeMap<str, str>) fails { Error } {
+    let m: EnvMap = EnvMap.with_capacity(env.len())
+    env.for_each { k, v => m.insert(k.clone(), v.clone()) }
+    load_map_override(input, mut m)?
+    let ks: [str] = m.keys_view()
+    let vs: [str] = m.values_view()
+    let i: u64 = 0u64
+    let n: u64 = ks.len()
+    while i < n {
+        let _ = env.insert(ks[i].clone(), vs[i].clone())
+        i += 1u64
+    }
+}

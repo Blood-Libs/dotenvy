@@ -1,0 +1,440 @@
+/// Compile-time lookup tables, SIMD (`u8x32`/`u8x16`) byte scanners, and
+/// Unicode-exact whitespace/alphanumeric helpers for `dotenvy`.
+///
+/// Every function in this file is zero-allocation and total over valid UTF-8
+/// (and safe over arbitrary byte slices).
+namespace dotenvy
+
+// ---------------------------------------------------------------------------
+// Compile-Time Lookup Tables
+// ---------------------------------------------------------------------------
+
+/// `1u8` for valid first byte of a `dotenvy 0.15.7` key: `[A-Za-z_]`.
+priv fn build_key_start_lut() -> [u8; 256] {
+    let t: [u8; 256] = [0u8; 256]
+    for i in 0x41..0x5B { t[i] = 1u8 } // A-Z
+    for i in 0x61..0x7B { t[i] = 1u8 } // a-z
+    t[0x5Fu64] = 1u8 // '_'
+    t
+}
+
+/// `1u8` for valid subsequent byte of a `dotenvy 0.15.7` key: `[A-Za-z0-9_.]`.
+priv fn build_key_rest_lut() -> [u8; 256] {
+    let t: [u8; 256] = [0u8; 256]
+    for i in 0x30..0x3A { t[i] = 1u8 } // 0-9
+    for i in 0x41..0x5B { t[i] = 1u8 } // A-Z
+    for i in 0x61..0x7B { t[i] = 1u8 } // a-z
+    t[0x5Fu64] = 1u8 // '_'
+    t[0x2Eu64] = 1u8 // '.'
+    t
+}
+
+/// `1u8` for ASCII alphanumeric bytes `[A-Za-z0-9]`.
+priv fn build_ascii_alnum_lut() -> [u8; 256] {
+    let t: [u8; 256] = [0u8; 256]
+    for i in 0x30..0x3A { t[i] = 1u8 } // 0-9
+    for i in 0x41..0x5B { t[i] = 1u8 } // A-Z
+    for i in 0x61..0x7B { t[i] = 1u8 } // a-z
+    t
+}
+
+/// `1u8` for ASCII whitespace (`0x09..=0x0D` and `0x20`).
+priv fn build_ascii_ws_lut() -> [u8; 256] {
+    let t: [u8; 256] = [0u8; 256]
+    t[0x09u64] = 1u8 // \t
+    t[0x0Au64] = 1u8 // \n
+    t[0x0Bu64] = 1u8 // \v
+    t[0x0Cu64] = 1u8 // \f
+    t[0x0Du64] = 1u8 // \r
+    t[0x20u64] = 1u8 // ' '
+    t
+}
+
+/// `1u8` for bytes that need double-quoting when serializing in `QuoteStyle.Auto`:
+/// control bytes `0x00..=0x20`, `0x7F`, `'\"'`, `'\''`, `'\\'`, `'$'`, or non-ASCII
+/// lead bytes `>= 0x80` (checked precisely for Unicode whitespace).
+priv fn build_ser_special_lut() -> [u8; 256] {
+    let t: [u8; 256] = [0u8; 256]
+    for i in 0x00..0x21 { t[i] = 1u8 } // controls + space
+    t[0x22u64] = 1u8 // '"'
+    t[0x24u64] = 1u8 // '$'
+    t[0x27u64] = 1u8 // '\''
+    t[0x5Cu64] = 1u8 // '\\'
+    t[0x7Fu64] = 1u8 // DEL
+    for i in 0x80..0x100 { t[i] = 2u8 } // non-ASCII (check Unicode ws)
+    t
+}
+
+/// First-character LUT for `dotenvy 0.15.7` keys (`[A-Za-z_]`).
+pub const KEY_START_LUT: [u8; 256] = build_key_start_lut()
+
+/// Continuation-character LUT for `dotenvy 0.15.7` keys (`[A-Za-z0-9_.]`).
+pub const KEY_REST_LUT: [u8; 256] = build_key_rest_lut()
+
+/// ASCII alphanumeric LUT (`[A-Za-z0-9]`).
+pub const ASCII_ALNUM_LUT: [u8; 256] = build_ascii_alnum_lut()
+
+/// ASCII whitespace LUT (`\t`, `\n`, `\x0B`, `\x0C`, `\r`, `' '`).
+pub const ASCII_WS_LUT: [u8; 256] = build_ascii_ws_lut()
+
+/// Serializer quoting trigger LUT (`0` = safe, `1` = must quote, `2` = check non-ASCII ws).
+pub const SER_SPECIAL_LUT: [u8; 256] = build_ser_special_lut()
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Key Validation
+// ---------------------------------------------------------------------------
+
+/// Validate a `.env` key byte slice against exact `dotenvy 0.15.7` rules:
+/// non-empty, starts with `[A-Za-z_]`, remaining bytes in `[A-Za-z0-9_.]`.
+@inline
+pub fn is_valid_key_bytes(key: [u8]) -> bool {
+    let n: u64 = key.len()
+    if n == 0u64 {
+        return false
+    }
+    if KEY_START_LUT[key[0u64].to_u64()] == 0u8 {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < n {
+        if KEY_REST_LUT[key[i].to_u64()] == 0u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Validate a `.env` key string against exact `dotenvy 0.15.7` rules.
+@inline
+pub fn is_valid_key(key: str) -> bool {
+    let b: [u8] = key
+    is_valid_key_bytes(b)
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation Slice Copy Helper
+// ---------------------------------------------------------------------------
+
+/// Copy `count` bytes from `src[src_off..]` to `dst[dst_off..]`.
+@inline(always)
+pub fn copy_bytes(src: [u8], src_off: u64, mut dst: [u8], dst_off: u64, count: u64) {
+    if count == 0u64 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < count {
+        dst[dst_off + i] = src[src_off + i]
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SIMD (`u8x32` / `u8x16`) Byte Scanners
+// ---------------------------------------------------------------------------
+
+/// Find the first occurrence of `needle` in `data[from..]`, or `data.len()`.
+@inline
+@overflow(wrap)
+pub fn find_byte_simd(data: [u8], from: u64, needle: u8) -> u64 {
+    let n: u64 = data.len()
+    let i: u64 = from
+    if n - i >= 32u64 {
+        let vn: simd<u8, 32> = std.simd.u8x32.splat(needle)
+        let lim32: u64 = n - 32u64
+        while i <= lim32 {
+            let v: simd<u8, 32> = std.simd.u8x32.load(data, i)
+            let m: u32 = (v == vn).bitmask()
+            if m != 0u32 {
+                return i + m.trailing_zeros().to_u64()
+            }
+            i += 32u64
+        }
+    }
+    if n - i >= 16u64 {
+        let vn16: simd<u8, 16> = std.simd.u8x16.splat(needle)
+        let v16: simd<u8, 16> = std.simd.u8x16.load(data, i)
+        let m16: u32 = (v16 == vn16).bitmask()
+        if m16 != 0u32 {
+            return i + m16.trailing_zeros().to_u64()
+        }
+        i += 16u64
+    }
+    while i < n {
+        if data[i] == needle {
+            return i
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Find the first `\n` (`0x0A`) in `data[from..]`, or `data.len()`.
+@inline
+pub fn find_newline_simd(data: [u8], from: u64) -> u64 {
+    find_byte_simd(data, from, 0x0Au8)
+}
+
+/// Find the first occurrence of byte `a` or `b` in `data[from..]`, or `data.len()`.
+@inline
+@overflow(wrap)
+pub fn find_any2_simd(data: [u8], from: u64, a: u8, b: u8) -> u64 {
+    let n: u64 = data.len()
+    let i: u64 = from
+    if n - i >= 32u64 {
+        let va: simd<u8, 32> = std.simd.u8x32.splat(a)
+        let vb: simd<u8, 32> = std.simd.u8x32.splat(b)
+        let lim32: u64 = n - 32u64
+        while i <= lim32 {
+            let v: simd<u8, 32> = std.simd.u8x32.load(data, i)
+            let m: u32 = ((v == va) | (v == vb)).bitmask()
+            if m != 0u32 {
+                return i + m.trailing_zeros().to_u64()
+            }
+            i += 32u64
+        }
+    }
+    if n - i >= 16u64 {
+        let va16: simd<u8, 16> = std.simd.u8x16.splat(a)
+        let vb16: simd<u8, 16> = std.simd.u8x16.splat(b)
+        let v16: simd<u8, 16> = std.simd.u8x16.load(data, i)
+        let m16: u32 = ((v16 == va16) | (v16 == vb16)).bitmask()
+        if m16 != 0u32 {
+            return i + m16.trailing_zeros().to_u64()
+        }
+        i += 16u64
+    }
+    while i < n {
+        let ch: u8 = data[i]
+        if ch == a || ch == b {
+            return i
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Find the first occurrence of byte `a`, `b`, or `c` in `data[from..]`, or `data.len()`.
+@inline
+@overflow(wrap)
+pub fn find_any3_simd(data: [u8], from: u64, a: u8, b: u8, c: u8) -> u64 {
+    let n: u64 = data.len()
+    let i: u64 = from
+    if n - i >= 32u64 {
+        let va: simd<u8, 32> = std.simd.u8x32.splat(a)
+        let vb: simd<u8, 32> = std.simd.u8x32.splat(b)
+        let vc: simd<u8, 32> = std.simd.u8x32.splat(c)
+        let lim32: u64 = n - 32u64
+        while i <= lim32 {
+            let v: simd<u8, 32> = std.simd.u8x32.load(data, i)
+            let m: u32 = ((v == va) | (v == vb) | (v == vc)).bitmask()
+            if m != 0u32 {
+                return i + m.trailing_zeros().to_u64()
+            }
+            i += 32u64
+        }
+    }
+    if n - i >= 16u64 {
+        let va16: simd<u8, 16> = std.simd.u8x16.splat(a)
+        let vb16: simd<u8, 16> = std.simd.u8x16.splat(b)
+        let vc16: simd<u8, 16> = std.simd.u8x16.splat(c)
+        let v16: simd<u8, 16> = std.simd.u8x16.load(data, i)
+        let m16: u32 = ((v16 == va16) | (v16 == vb16) | (v16 == vc16)).bitmask()
+        if m16 != 0u32 {
+            return i + m16.trailing_zeros().to_u64()
+        }
+        i += 16u64
+    }
+    while i < n {
+        let ch: u8 = data[i]
+        if ch == a || ch == b || ch == c {
+            return i
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Fast SIMD scan for `QuotedLines` `Complete` state: stops at any byte that
+/// could transition out of `Complete`:
+/// - `<= 0x20` (ASCII space/tabs/controls, incl. `\n`/`\r`),
+/// - `>= 0x80` (non-ASCII UTF-8 which may be Unicode whitespace),
+/// - `'"'` (`0x22`), `'\''` (`0x27`), `'\\'` (`0x5C`).
+@inline
+@overflow(wrap)
+pub fn find_quoted_complete_stop(data: [u8], from: u64) -> u64 {
+    let n: u64 = data.len()
+    let i: u64 = from
+    if n - i >= 32u64 {
+        let v_sp: simd<u8, 32> = std.simd.u8x32.splat(0x20u8)
+        let v_hi: simd<u8, 32> = std.simd.u8x32.splat(0x80u8)
+        let v_dq: simd<u8, 32> = std.simd.u8x32.splat(0x22u8)
+        let v_sq: simd<u8, 32> = std.simd.u8x32.splat(0x27u8)
+        let v_bs: simd<u8, 32> = std.simd.u8x32.splat(0x5Cu8)
+        let lim32: u64 = n - 32u64
+        while i <= lim32 {
+            let v: simd<u8, 32> = std.simd.u8x32.load(data, i)
+            let m: u32 = ((v <= v_sp) | (v >= v_hi) | (v == v_dq) | (v == v_sq) | (v == v_bs)).bitmask()
+            if m != 0u32 {
+                return i + m.trailing_zeros().to_u64()
+            }
+            i += 32u64
+        }
+    }
+    if n - i >= 16u64 {
+        let v_sp: simd<u8, 16> = std.simd.u8x16.splat(0x20u8)
+        let v_hi: simd<u8, 16> = std.simd.u8x16.splat(0x80u8)
+        let v_dq: simd<u8, 16> = std.simd.u8x16.splat(0x22u8)
+        let v_sq: simd<u8, 16> = std.simd.u8x16.splat(0x27u8)
+        let v_bs: simd<u8, 16> = std.simd.u8x16.splat(0x5Cu8)
+        let v16: simd<u8, 16> = std.simd.u8x16.load(data, i)
+        let m16: u32 = ((v16 <= v_sp) | (v16 >= v_hi) | (v16 == v_dq) | (v16 == v_sq) | (v16 == v_bs)).bitmask()
+        if m16 != 0u32 {
+            return i + m16.trailing_zeros().to_u64()
+        }
+        i += 16u64
+    }
+    while i < n {
+        let b: u8 = data[i]
+        if b <= 0x20u8 || b >= 0x80u8 || b == 0x22u8 || b == 0x27u8 || b == 0x5Cu8 {
+            return i
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Fast SIMD scan for unquoted value runs in `parse_value`: stops at the first
+/// `' '` (`0x20`), `'\t'` (`0x09`), `'"'` (`0x22`), `'\''` (`0x27`), `'\\'`
+/// (`0x5C`), or `'$'` (`0x24`). Non-ASCII UTF-8 bytes are safe to bulk-copy.
+@inline
+@overflow(wrap)
+pub fn find_unquoted_val_stop(data: [u8], from: u64) -> u64 {
+    let n: u64 = data.len()
+    let i: u64 = from
+    if n - i >= 32u64 {
+        let v_sp: simd<u8, 32> = std.simd.u8x32.splat(0x20u8)
+        let v_tb: simd<u8, 32> = std.simd.u8x32.splat(0x09u8)
+        let v_dq: simd<u8, 32> = std.simd.u8x32.splat(0x22u8)
+        let v_sq: simd<u8, 32> = std.simd.u8x32.splat(0x27u8)
+        let v_bs: simd<u8, 32> = std.simd.u8x32.splat(0x5Cu8)
+        let v_dl: simd<u8, 32> = std.simd.u8x32.splat(0x24u8)
+        let lim32: u64 = n - 32u64
+        while i <= lim32 {
+            let v: simd<u8, 32> = std.simd.u8x32.load(data, i)
+            let m: u32 = (
+                (v == v_sp) | (v == v_tb) | (v == v_dq) | (v == v_sq) | (v == v_bs) | (v == v_dl)
+            ).bitmask()
+            if m != 0u32 {
+                return i + m.trailing_zeros().to_u64()
+            }
+            i += 32u64
+        }
+    }
+    if n - i >= 16u64 {
+        let v_sp: simd<u8, 16> = std.simd.u8x16.splat(0x20u8)
+        let v_tb: simd<u8, 16> = std.simd.u8x16.splat(0x09u8)
+        let v_dq: simd<u8, 16> = std.simd.u8x16.splat(0x22u8)
+        let v_sq: simd<u8, 16> = std.simd.u8x16.splat(0x27u8)
+        let v_bs: simd<u8, 16> = std.simd.u8x16.splat(0x5Cu8)
+        let v_dl: simd<u8, 16> = std.simd.u8x16.splat(0x24u8)
+        let v16: simd<u8, 16> = std.simd.u8x16.load(data, i)
+        let m16: u32 = (
+            (v16 == v_sp) | (v16 == v_tb) | (v16 == v_dq) | (v16 == v_sq) | (v16 == v_bs) | (v16 == v_dl)
+        ).bitmask()
+        if m16 != 0u32 {
+            return i + m16.trailing_zeros().to_u64()
+        }
+        i += 16u64
+    }
+    while i < n {
+        let b: u8 = data[i]
+        if b == 0x20u8 || b == 0x09u8 || b == 0x22u8 || b == 0x27u8 || b == 0x5Cu8 || b == 0x24u8 {
+            return i
+        }
+        i += 1u64
+    }
+    n
+}
+
+// ---------------------------------------------------------------------------
+// Unicode-Exact Whitespace & Scalar Count Helpers (Zero Allocation)
+// ---------------------------------------------------------------------------
+
+/// Advance `from` past leading Unicode `White_Space` characters in valid UTF-8 `data`.
+@inline
+pub fn skip_leading_ws(data: [u8], from: u64) -> u64 {
+    let n: u64 = data.len()
+    let i: u64 = from
+    while i < n {
+        let b: u8 = data[i]
+        if b < 128u8 {
+            if ASCII_WS_LUT[b.to_u64()] != 0u8 {
+                i += 1u64
+            } else {
+                return i
+            }
+        } else {
+            match try std.bytes.decode_utf8_at(data, i) {
+                .Ok(d) => {
+                    if std.text.is_whitespace(d.c) {
+                        i += d.len
+                    } else {
+                        return i
+                    }
+                },
+                .Err(_) => return i,
+            }
+        }
+    }
+    i
+}
+
+/// Shrink `end` backwards past trailing Unicode `White_Space` characters in valid UTF-8 `data`.
+@inline
+pub fn trim_trailing_ws(data: [u8], start: u64, end0: u64) -> u64 {
+    let end: u64 = end0
+    while end > start {
+        let b: u8 = data[end - 1u64]
+        if b < 128u8 {
+            if ASCII_WS_LUT[b.to_u64()] != 0u8 {
+                end -= 1u64
+            } else {
+                return end
+            }
+        } else {
+            // Walk back to UTF-8 lead byte (at most 4 bytes)
+            let p: u64 = end - 1u64
+            while p > start && (data[p] & 0xC0u8) == 0x80u8 {
+                p -= 1u64
+            }
+            match try std.bytes.decode_utf8_at(data, p) {
+                .Ok(d) => {
+                    if p + d.len == end && std.text.is_whitespace(d.c) {
+                        end = p
+                    } else {
+                        return end
+                    }
+                },
+                .Err(_) => return end,
+            }
+        }
+    }
+    end
+}
+
+/// Count Unicode scalar values in valid UTF-8 prefix `data[0..byte_pos]`.
+/// Called only on cold `LineParse` error paths to match Rust `chars().enumerate()`.
+@cold
+pub fn count_utf8_chars(data: [u8], byte_pos: u64) -> u64 {
+    let lim: u64 = if byte_pos > data.len() { data.len() } else { byte_pos }
+    let count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < lim {
+        if (data[i] & 0xC0u8) != 0x80u8 {
+            count += 1u64
+        }
+        i += 1u64
+    }
+    count
+}

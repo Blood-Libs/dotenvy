@@ -1,0 +1,313 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for key validation,
+/// streaming scanning (`EnvScanner`, `parse_line_into`), pre-warmed reusable
+/// `EnvStream` with `$VAR`/`${VAR}` substitution, and `*_into` serializers,
+/// plus `std.Tape` property round-trip, streaming vs DOM equivalence, and
+/// hostile-byte zero-trap fuzz tests.
+namespace dotenvy
+
+// ---------------------------------------------------------------------------
+// 1. `@budget(max_heap_allocs: 0)` Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_key_validation() -> u64 {
+    let ok_count: u64 = 0u64
+    let good: [str; 6] = ["A", "_Z", "DATABASE_URL", "app.env.v2", "export", "KEY_0123456789"]
+    let bad: [str; 6] = ["", "1BAD", ".DOT", "A-B", "A B", "café"]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        if is_valid_key(good[i]) {
+            ok_count += 1u64
+        }
+        if !is_valid_key(bad[i]) {
+            ok_count += 1u64
+        }
+        i += 1u64
+    }
+    assert ok_count == 12u64
+    ok_count
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_scanner_and_parse_line_into(input: [u8]) -> u64 fails { Error } {
+    let key_buf: [u8; 128] = [0u8; 128]
+    let val_buf: [u8; 512] = [0u8; 512]
+
+    // 1. Single-line parse_line_into
+    let single: Option<ScannedEntry> = parse_line_into("export APP_NAME=\"hello \\\"world\\\"\\n\"", mut key_buf, mut val_buf)?
+    assert single is .Some(ScannedEntry { key_len: 8u64, val_len: 14u64 })
+    assert std.bytes.eq(key_buf[0u64..8u64], "APP_NAME")
+    assert std.bytes.eq(val_buf[0u64..14u64], "hello \"world\"\n")
+
+    // 2. Full multi-line document scan with EnvScanner
+    let sc: EnvScanner = EnvScanner.new(Options.new())
+    let count: u64 = 0u64
+    let total_bytes: u64 = 0u64
+    while sc.next_into(input, mut key_buf, mut val_buf)? is .Some(e) {
+        count += 1u64
+        total_bytes += e.key_len + e.val_len
+    }
+    assert count == 7u64
+    total_bytes + count
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_stream_steady_state(mut stream: EnvStream, input: [u8]) -> u64 fails { Error } {
+    stream.reset(Options.new())
+    let count: u64 = 0u64
+    let total_bytes: u64 = 0u64
+    while stream.next_span(input)? is .Some(sp) {
+        let kb: [u8] = span_key_bytes(input, sp)
+        let vb: [u8] = stream.span_value_bytes(input, sp)
+        count += 1u64
+        total_bytes += kb.len() + vb.len()
+    }
+    assert count == 6u64
+    total_bytes
+}
+
+@budget(max_heap_allocs: 0)
+priv fn proof_zero_alloc_format_into() -> u64 fails { Error } {
+    let out: [u8; 256] = [0u8; 256]
+
+    let n1: u64 = format_entry_into("HOST", "127.0.0.1", false, .Auto, mut out)?
+    assert n1 == format_entry_len("HOST", "127.0.0.1", false, .Auto)?
+    assert std.bytes.eq(out[0u64..n1], "HOST=127.0.0.1")
+
+    let n2: u64 = format_entry_into("SECRET", "a\"b\\c$$d\ne", true, .Auto, mut out)?
+    assert n2 == format_entry_len("SECRET", "a\"b\\c$$d\ne", true, .Auto)?
+    assert std.bytes.eq(out[0u64..n2], "export SECRET=\"a\\\"b\\\\c\\$$d\\ne\"")
+
+    let n3: u64 = format_value_into("hello #world", .Single, mut out)?
+    assert n3 == format_value_len("hello #world", .Single)
+    assert std.bytes.eq(out[0u64..n3], "'hello #world'")
+
+    // BufferTooSmall error path also allocates 0 heap bytes
+    let tiny: [u8; 4] = [0u8; 4]
+    let r_small: Result<u64, Error> = try format_entry_into("LONG_KEY", "value", false, .Auto, mut tiny)
+    assert r_small is .Err(.BufferTooSmall { needed: 14u64, available: 4u64 })
+
+    n1 + n2 + n3
+}
+
+test "budget_zero_alloc_key_validation" {
+    assert proof_zero_alloc_key_validation() == 12u64
+}
+
+test "budget_zero_alloc_scanner_and_parse_line_into" {
+    let doc: str = "# header comment\nHOST=api.internal\nPORT=8080 # inline comment\nexport MODE=\"production\"\nPEM=\"-----BEGIN KEY-----\nline-two\n-----END KEY-----\"\nRAW='literal $$VAR and \\backslash'\nEMPTY=\nESCAPED=my\\ spaced\\ value\n"
+    let b: [u8] = doc
+    assert proof_zero_alloc_scanner_and_parse_line_into(b)? > 80u64
+}
+
+test "budget_zero_alloc_env_stream_steady_state" {
+    // Pre-size stream once, then prove 0 heap allocations during steady-state
+    // document parsing WITH chained `$VAR` / `${VAR}` substitutions!
+    let stream: EnvStream = EnvStream.with_capacity(Options.new(), 512u64, 32u64, 1024u64)
+    let doc: str = "HOST=db.internal\nPORT=5432\nUSER=app_svc\nDSN=\"postgres://$${USER}@$${HOST}:$${PORT}/prod\"\nREPLICA=\"$${HOST}:5433\"\nEMPTY=\n"
+    let b: [u8] = doc
+    // Warm up once, then run twice under `@budget(max_heap_allocs: 0)`
+    let w1: u64 = proof_zero_alloc_stream_steady_state(mut stream, b)?
+    let w2: u64 = proof_zero_alloc_stream_steady_state(mut stream, b)?
+    assert w1 == w2 && w1 > 80u64
+}
+
+test "budget_zero_alloc_format_into" {
+    assert proof_zero_alloc_format_into()? > 40u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. `std.Tape` Property & Zero-Trap Fuzz Tests
+// ---------------------------------------------------------------------------
+
+priv fn tape_valid_key(mut t: std.Tape) -> str {
+    let first_pool: [u8; 10] = [0x41u8, 0x42u8, 0x4Bu8, 0x5Au8, 0x61u8, 0x6Du8, 0x7Au8, 0x5Fu8, 0x44u8, 0x53u8]
+    let rest_pool: [u8; 14] = [
+        0x41u8, 0x5Au8, 0x61u8, 0x7Au8, 0x30u8, 0x35u8, 0x39u8,
+        0x5Fu8, 0x2Eu8, 0x4Bu8, 0x45u8, 0x59u8, 0x78u8, 0x31u8,
+    ]
+    let len: u64 = 1u64 + t.pick(14u64)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    b.push_byte(first_pool[t.pick(10u64)])
+    let i: u64 = 1u64
+    while i < len {
+        b.push_byte(rest_pool[t.pick(14u64)])
+        i += 1u64
+    }
+    b.into_str() ?? "K"
+}
+
+priv fn tape_arbitrary_utf8_value(mut t: std.Tape) -> str {
+    let pieces: [str; 16] = [
+        "abc", "123", " ", "\t", "\n", "\r",
+        "\"", "'", "\\", "$$", "$$VAR", "$${VAR}",
+        "#", "#tag", "café", "🚀\u{00A0}",
+    ]
+    let count: u64 = t.pick(8u64)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(count * 6u64)
+    let i: u64 = 0u64
+    while i < count {
+        b.push_str(pieces[t.pick(16u64)])
+        i += 1u64
+    }
+    b.into_str() ?? ""
+}
+
+priv fn tape_hostile_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let pool: [u8; 28] = [
+        0x0Au8, 0x0Du8, 0x20u8, 0x09u8, // \n \r ' ' \t
+        0x23u8, 0x3Du8, 0x22u8, 0x27u8, // # = " '
+        0x5Cu8, 0x24u8, 0x7Bu8, 0x7Du8, // \ $ { }
+        0x6Eu8, 0x72u8, 0x74u8, 0x61u8, // n r t a
+        0x41u8, 0x5Fu8, 0x2Eu8, 0x30u8, // A _ . 0
+        0x2Du8, 0x3Au8, 0x00u8, 0x7Fu8, // - : NUL DEL
+        0xEFu8, 0xBBu8, 0xBFu8, 0xFFu8, // BOM & invalid UTF-8
+    ]
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let ch: u8 = if t.pick(6u64) == 0u64 {
+            t.pick(256u64).to_u8()
+        } else {
+            pool[t.pick(28u64)]
+        }
+        b.push_byte(ch)
+        i += 1u64
+    }
+    b.into_vec()
+}
+
+test "property_serialize_parse_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let count: u64 = t.pick(10u64)
+    let entries: Vec<Entry> = Vec.with_capacity(count)
+    let i: u64 = 0u64
+    while i < count {
+        let k: str = tape_valid_key(mut t)
+        let v: str = tape_arbitrary_utf8_value(mut t)
+        entries.push(Entry.new(move k, move v))
+        i += 1u64
+    }
+
+    let style_pick: u64 = t.pick(3u64)
+    let style: QuoteStyle = if style_pick == 0u64 {
+        .Auto
+    } else if style_pick == 1u64 {
+        .Double
+    } else {
+        .Single
+    }
+    let exp: bool = t.pick(2u64) == 1u64
+
+    let wire: str = format_to_string_with(entries.view_of(), exp, style)?
+    let parsed: Vec<Entry> = from_str(wire)?
+    assert parsed == entries
+}
+
+test "property_streaming_vs_dom_equivalence" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // Generate a valid `.env` document with no `$` (so EnvScanner, EnvStream, EnvIter, and from_bytes all agree!)
+    let count: u64 = t.pick(10u64)
+    let entries: Vec<Entry> = Vec.with_capacity(count)
+    let i: u64 = 0u64
+    while i < count {
+        let k: str = tape_valid_key(mut t)
+        let v: str = tape_arbitrary_utf8_value(mut t)
+        entries.push(Entry.new(move k, move v))
+        i += 1u64
+    }
+    let wire: str = format_to_string_with(entries.view_of(), t.pick(2u64) == 1u64, .Auto)?
+    let wb: [u8] = wire
+
+    // 1. DOM `from_bytes`
+    let dom: Vec<Entry> = from_bytes(wb)?
+
+    // 2. `EnvStream`
+    let stream: EnvStream = EnvStream.new(Options.new())
+    let from_stream: Vec<Entry> = Vec.new()
+    while stream.next_span(wb)? is .Some(sp) {
+        let ks: str = std.bytes.to_str(span_key_bytes(wb, sp)) ?? ""
+        let vs: str = std.bytes.to_str(stream.span_value_bytes(wb, sp)) ?? ""
+        from_stream.push(Entry.new(move ks, move vs))
+    }
+    assert from_stream == dom
+
+    // 3. `EnvScanner` (0-alloc fixed buffers)
+    let key_buf: [u8; 256] = [0u8; 256]
+    let val_buf: [u8; 1024] = [0u8; 1024]
+    let sc: EnvScanner = EnvScanner.new(Options.new())
+    let from_sc: Vec<Entry> = Vec.new()
+    while sc.next_into(wb, mut key_buf, mut val_buf)? is .Some(e) {
+        let ks: str = std.bytes.to_str(key_buf[0u64..e.key_len]) ?? ""
+        let vs: str = std.bytes.to_str(val_buf[0u64..e.val_len]) ?? ""
+        from_sc.push(Entry.new(move ks, move vs))
+    }
+    assert from_sc == dom
+
+    // 4. `EnvIter`
+    let it: EnvIter = from_bytes_iter_with(wb, Options.new())
+    let from_it: Vec<Entry> = Vec.new()
+    while it.next()? is .Some(e) {
+        from_it.push(move e)
+    }
+    assert from_it == dom
+}
+
+test "fuzz_hostile_bytes_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw: Vec<u8> = tape_hostile_bytes(mut t, 160u64)
+    let sl: [u8] = raw.view_of()
+    let opts: Options = Options {
+        strip_bom: t.pick(2u64) == 1u64,
+        default_values: t.pick(2u64) == 1u64,
+    }
+
+    // 1. EnvStream must never trap and must always terminate
+    let stream: EnvStream = EnvStream.new(opts)
+    let s_ok: u64 = 0u64
+    let s_err: u64 = 0u64
+    let guard: u64 = 0u64
+    while guard < 256u64 {
+        guard += 1u64
+        match try stream.next_span(sl) {
+            .Ok(.Some(_)) => s_ok += 1u64,
+            .Ok(.None) => break,
+            .Err(e) => {
+                assert e.code() >= 1u64 && e.code() <= 4u64
+                s_err += 1u64
+            },
+        }
+    }
+    assert guard < 256u64
+
+    // 2. EnvIter must agree on exact Ok/Err counts with EnvStream
+    let it: EnvIter = from_bytes_iter_with(sl, opts)
+    let i_ok: u64 = 0u64
+    let i_err: u64 = 0u64
+    let guard2: u64 = 0u64
+    while guard2 < 256u64 {
+        guard2 += 1u64
+        match try it.next() {
+            .Ok(.Some(_)) => i_ok += 1u64,
+            .Ok(.None) => break,
+            .Err(_) => i_err += 1u64,
+        }
+    }
+    assert i_ok == s_ok && i_err == s_err
+
+    // 3. EnvScanner must never trap on the exact same hostile bytes
+    let key_buf: [u8; 256] = [0u8; 256]
+    let val_buf: [u8; 512] = [0u8; 512]
+    let sc: EnvScanner = EnvScanner.new(opts)
+    let guard3: u64 = 0u64
+    while guard3 < 256u64 {
+        guard3 += 1u64
+        match try sc.next_into(sl, mut key_buf, mut val_buf) {
+            .Ok(.Some(_)) => {},
+            .Ok(.None) => break,
+            .Err(e) => assert e.code() >= 1u64 && e.code() <= 4u64,
+        }
+    }
+    assert guard3 < 256u64
+}

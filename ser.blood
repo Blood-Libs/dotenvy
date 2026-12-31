@@ -1,0 +1,340 @@
+/// Lossless `.env` serializer with zero-allocation `*_into` hot paths,
+/// calibrated to exact `dotenvy 0.15.7` round-trip rules.
+///
+/// Important `dotenvy 0.15.7` escaping rule: inside double-quoted values,
+/// `dotenvy` recognizes ONLY `\\`, `\"`, `\'`, `\$`, `\ `, and `\n` (not `\r`
+/// or `\t`). Accordingly, this serializer escapes `\`, `"`, `$`, and `\n`
+/// inside `"..."`, while keeping `\r`, `\t`, and all other UTF-8 bytes verbatim
+/// inside `"..."` so every valid UTF-8 value round-trips bit-for-bit!
+namespace dotenvy
+
+/// Determine whether `val` needs quoting in `QuoteStyle.Auto`:
+/// - Values starting with `#` must be quoted (`KEY=#foo` parses as empty).
+/// - Values containing ASCII controls/whitespace (`<= 0x20`, `0x7F`),
+///   `"`, `'`, `\`, `$`, or Unicode `White_Space` must be quoted.
+@inline
+priv fn needs_double_quote_auto(val: [u8]) -> bool {
+    let n: u64 = val.len()
+    if n == 0u64 {
+        return false
+    }
+    if val[0u64] == 0x23u8 {
+        return true
+    }
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = val[i]
+        let tag: u8 = SER_SPECIAL_LUT[b.to_u64()]
+        if tag == 1u8 {
+            return true
+        } else if tag == 2u8 {
+            match try std.bytes.decode_utf8_at(val, i) {
+                .Ok(d) => {
+                    if std.text.is_whitespace(d.c) {
+                        return true
+                    }
+                    i += d.len
+                },
+                .Err(_) => return true,
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    false
+}
+
+/// Returns `true` if `val` can be wrapped safely in single quotes (`'...'`)
+/// under `dotenvy 0.15.7` `QuotedLines` rules (must contain neither `'` nor `\`,
+/// since `QuotedLines` treats `\` as `StrongOpenEscape`).
+@inline
+priv fn can_single_quote(val: [u8]) -> bool {
+    find_any2_simd(val, 0u64, 0x27u8, 0x5Cu8) == val.len()
+}
+
+/// Resolve the effective quoting mode for `val` and `style`:
+/// `0u8` = unquoted, `1u8` = single-quoted `'...'`, `2u8` = double-quoted `"..."`.
+@inline
+priv fn resolve_quote_mode(val: [u8], style: QuoteStyle) -> u8 {
+    match style {
+        .Auto => if needs_double_quote_auto(val) { 2u8 } else { 0u8 },
+        .Double => 2u8,
+        .Single => if can_single_quote(val) { 1u8 } else { 2u8 },
+    }
+}
+
+/// Compute the exact byte length produced by double-quoting and escaping `val`.
+@inline
+priv fn double_quoted_len(val: [u8]) -> u64 {
+    let n: u64 = val.len()
+    let extra: u64 = 2u64 // opening & closing '"'
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = val[i]
+        if b == 0x22u8 || b == 0x5Cu8 || b == 0x24u8 || b == 0x0Au8 {
+            extra += 1u64
+        }
+        i += 1u64
+    }
+    n + extra
+}
+
+/// Compute the exact serialized byte length of `value` under `style` (zero alloc).
+@inline
+pub fn format_value_len(value: str, style: QuoteStyle) -> u64 {
+    let vb: [u8] = value
+    let mode: u8 = resolve_quote_mode(vb, style)
+    if mode == 0u8 {
+        vb.len()
+    } else if mode == 1u8 {
+        vb.len() + 2u64
+    } else {
+        double_quoted_len(vb)
+    }
+}
+
+/// Format `value` into caller-supplied byte slice `out` with zero heap
+/// allocations, returning the number of bytes written.
+pub fn format_value_into(value: str, style: QuoteStyle, mut out: [u8]) -> u64 fails { Error } {
+    let vb: [u8] = value
+    let mode: u8 = resolve_quote_mode(vb, style)
+    if mode == 0u8 {
+        let need: u64 = vb.len()
+        if need > out.len() {
+            fail .BufferTooSmall { needed: need, available: out.len() }
+        }
+        copy_bytes(vb, 0u64, mut out, 0u64, need)
+        return need
+    }
+    if mode == 1u8 {
+        let need: u64 = vb.len() + 2u64
+        if need > out.len() {
+            fail .BufferTooSmall { needed: need, available: out.len() }
+        }
+        out[0u64] = 0x27u8
+        copy_bytes(vb, 0u64, mut out, 1u64, vb.len())
+        out[vb.len() + 1u64] = 0x27u8
+        return need
+    }
+    let need: u64 = double_quoted_len(vb)
+    if need > out.len() {
+        fail .BufferTooSmall { needed: need, available: out.len() }
+    }
+    let w: u64 = 0u64
+    out[w] = 0x22u8
+    w += 1u64
+    let n: u64 = vb.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = vb[i]
+        if b == 0x22u8 || b == 0x5Cu8 || b == 0x24u8 {
+            out[w] = 0x5Cu8
+            out[w + 1u64] = b
+            w += 2u64
+        } else if b == 0x0Au8 {
+            out[w] = 0x5Cu8
+            out[w + 1u64] = 0x6Eu8
+            w += 2u64
+        } else {
+            out[w] = b
+            w += 1u64
+        }
+        i += 1u64
+    }
+    out[w] = 0x22u8
+    w + 1u64
+}
+
+/// Compute the exact serialized byte length of a single `KEY=VALUE` (or
+/// `export KEY=VALUE`) entry without trailing newline (zero alloc).
+pub fn format_entry_len(
+    key: str,
+    value: str,
+    export_prefix: bool,
+    style: QuoteStyle,
+) -> u64 fails { Error } {
+    if !is_valid_key(key) {
+        fail .InvalidKey { key: key.clone() }
+    }
+    let prefix_len: u64 = if export_prefix { 7u64 } else { 0u64 } // "export "
+    prefix_len + key.len() + 1u64 + format_value_len(value, style)
+}
+
+/// Format one `.env` entry (`KEY=VALUE` or `export KEY=VALUE`, no trailing `\n`)
+/// into caller-supplied `out` with zero heap allocations.
+pub fn format_entry_into(
+    key: str,
+    value: str,
+    export_prefix: bool,
+    style: QuoteStyle,
+    mut out: [u8],
+) -> u64 fails { Error } {
+    if !is_valid_key(key) {
+        fail .InvalidKey { key: key.clone() }
+    }
+    let kb: [u8] = key
+    let need: u64 = (if export_prefix { 7u64 } else { 0u64 }) + kb.len() + 1u64 + format_value_len(value, style)
+    if need > out.len() {
+        fail .BufferTooSmall { needed: need, available: out.len() }
+    }
+    let w: u64 = 0u64
+    if export_prefix {
+        copy_bytes("export ", 0u64, mut out, 0u64, 7u64)
+        w = 7u64
+    }
+    copy_bytes(kb, 0u64, mut out, w, kb.len())
+    w += kb.len()
+    out[w] = 0x3Du8 // '='
+    w += 1u64
+    let out_len: u64 = out.len()
+    let vlen: u64 = format_value_into(value, style, mut out[w..out_len])?
+    w + vlen
+}
+
+/// Append one serialized `.env` entry (without trailing newline) onto `out`.
+pub fn push_entry_bytes(
+    mut out: std.bytes.Bytes,
+    key: str,
+    value: str,
+    export_prefix: bool,
+    style: QuoteStyle,
+) fails { Error } {
+    if !is_valid_key(key) {
+        fail .InvalidKey { key: key.clone() }
+    }
+    if export_prefix {
+        out.push_str("export ")
+    }
+    out.push_str(key)
+    out.push_byte(0x3Du8)
+    let vb: [u8] = value
+    let mode: u8 = resolve_quote_mode(vb, style)
+    if mode == 0u8 {
+        out.push_bytes(vb)
+    } else if mode == 1u8 {
+        out.push_byte(0x27u8)
+        out.push_bytes(vb)
+        out.push_byte(0x27u8)
+    } else {
+        out.push_byte(0x22u8)
+        let n: u64 = vb.len()
+        let start: u64 = 0u64
+        let i: u64 = 0u64
+        while i < n {
+            let b: u8 = vb[i]
+            if b == 0x22u8 || b == 0x5Cu8 || b == 0x24u8 {
+                if i > start {
+                    out.push_bytes(vb[start..i])
+                }
+                out.push_byte(0x5Cu8)
+                out.push_byte(b)
+                start = i + 1u64
+            } else if b == 0x0Au8 {
+                if i > start {
+                    out.push_bytes(vb[start..i])
+                }
+                out.push_byte(0x5Cu8)
+                out.push_byte(0x6Eu8)
+                start = i + 1u64
+            }
+            i += 1u64
+        }
+        if n > start {
+            out.push_bytes(vb[start..n])
+        }
+        out.push_byte(0x22u8)
+    }
+}
+
+/// Format a single `(key, value)` entry as a `.env` line using `QuoteStyle.Auto`.
+pub fn format_entry(key: str, value: str) -> str fails { Error } {
+    format_entry_with(key, value, false, .Auto)?
+}
+
+/// Format a single `(key, value)` entry with explicit `export_prefix` and [[QuoteStyle]].
+pub fn format_entry_with(
+    key: str,
+    value: str,
+    export_prefix: bool,
+    style: QuoteStyle,
+) -> str fails { Error } {
+    let need: u64 = format_entry_len(key, value, export_prefix, style)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(need)
+    push_entry_bytes(mut out, key, value, export_prefix, style)?
+    out.into_str() ?? ""
+}
+
+/// Serialize a slice of [[Entry]] items into a newline-terminated `.env` string
+/// using `QuoteStyle.Auto`.
+pub fn format_to_string(entries: [Entry]) -> str fails { Error } {
+    format_to_string_with(entries, false, .Auto)?
+}
+
+/// Serialize a slice of [[Entry]] items into a newline-terminated `.env` string
+/// with explicit `export_prefix` and [[QuoteStyle]].
+pub fn format_to_string_with(
+    entries: [Entry],
+    export_prefix: bool,
+    style: QuoteStyle,
+) -> str fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(entries.len() * 32u64)
+    let i: u64 = 0u64
+    let n: u64 = entries.len()
+    while i < n {
+        push_entry_bytes(mut out, entries[i].key, entries[i].value, export_prefix, style)?
+        out.push_byte(0x0Au8)
+        i += 1u64
+    }
+    out.into_str() ?? ""
+}
+
+/// Serialize an [[EnvMap]] into a `.env` string in insertion order.
+pub fn format_map_to_string(env: EnvMap) -> str fails { Error } {
+    format_map_to_string_with(env, false, .Auto)?
+}
+
+/// Serialize an [[EnvMap]] with explicit `export_prefix` and [[QuoteStyle]].
+pub fn format_map_to_string_with(
+    env: EnvMap,
+    export_prefix: bool,
+    style: QuoteStyle,
+) -> str fails { Error } {
+    let ks: [str] = env.keys_view()
+    let vs: [str] = env.values_view()
+    let n: u64 = ks.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n * 32u64)
+    let i: u64 = 0u64
+    while i < n {
+        push_entry_bytes(mut out, ks[i], vs[i], export_prefix, style)?
+        out.push_byte(0x0Au8)
+        i += 1u64
+    }
+    out.into_str() ?? ""
+}
+
+/// Serialize a sorted `std.BTreeMap<str, str>` into a canonical `.env` string.
+pub fn format_btree_to_string(env: std.BTreeMap<str, str>) -> str fails { Error } {
+    format_btree_to_string_with(env, false, .Auto)?
+}
+
+/// Serialize a sorted `std.BTreeMap<str, str>` with explicit `export_prefix` and [[QuoteStyle]].
+pub fn format_btree_to_string_with(
+    env: std.BTreeMap<str, str>,
+    export_prefix: bool,
+    style: QuoteStyle,
+) -> str fails { Error } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(env.len() * 32u64)
+    let first_err: Option<Error> = .None
+    env.for_each { k, v =>
+        if first_err is .None {
+            match try push_entry_bytes(mut out, k, v, export_prefix, style) {
+                .Ok(_) => out.push_byte(0x0Au8),
+                .Err(e) => first_err = .Some(move e),
+            }
+        }
+    }
+    if first_err is .Some(e) {
+        fail e
+    }
+    out.into_str() ?? ""
+}

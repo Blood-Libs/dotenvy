@@ -1,0 +1,317 @@
+/// Core types, error model, options, deterministic `EnvMap`, and pure
+/// `EnvLookup` service for `dotenvy`.
+namespace dotenvy
+
+// ---------------------------------------------------------------------------
+// Error Model
+// ---------------------------------------------------------------------------
+
+/// Errors produced when parsing or serializing `.env` documents.
+@derive(Eq, Show)
+pub enum Error {
+    /// Syntax or escape error on a `.env` line or value slice, matching
+    /// `dotenvy::Error::LineParse(String, usize)`.
+    LineParse { line: str, pos: u64 },
+    /// Input byte slice contained invalid UTF-8 at byte offset `pos`
+    /// (pure mirror of `dotenvy::Error::Io(InvalidData)` on line reads).
+    InvalidUtf8 { pos: u64 },
+    /// Attempted to serialize a key that is not a valid `.env` identifier
+    /// (`[A-Za-z_][A-Za-z0-9_.]*`).
+    InvalidKey { key: str },
+    /// Caller-supplied scratch or output buffer was too small for the result.
+    BufferTooSmall { needed: u64, available: u64 },
+}
+
+/// Format an [[Error]] in the same human-readable format as `dotenvy 0.15.7`.
+pub fn Error.display(e: Error) -> str {
+    match e {
+        .LineParse { line, pos } => "Error parsing line: '$line', error at line index: $pos",
+        .InvalidUtf8 { pos } => "Invalid UTF-8 sequence at byte index: $pos",
+        .InvalidKey { key } => "Invalid environment variable key: '$key'",
+        .BufferTooSmall { needed, available } => "Buffer too small: needed $needed bytes, available $available",
+    }
+}
+
+/// Numeric discriminant for compact error classification (`1..=4`).
+@inline
+pub fn Error.code(e: Error) -> u64 {
+    match e {
+        .LineParse { .. } => 1u64,
+        .InvalidUtf8 { .. } => 2u64,
+        .InvalidKey { .. } => 3u64,
+        .BufferTooSmall { .. } => 4u64,
+    }
+}
+
+/// Returns `true` if `e` is `Error.LineParse`.
+@inline
+pub fn Error.is_line_parse(e: Error) -> bool {
+    e is .LineParse { .. }
+}
+
+/// Returns `true` if `e` is `Error.InvalidUtf8`.
+@inline
+pub fn Error.is_invalid_utf8(e: Error) -> bool {
+    e is .InvalidUtf8 { .. }
+}
+
+// ---------------------------------------------------------------------------
+// Entry & Scanned Span Types
+// ---------------------------------------------------------------------------
+
+/// One parsed `(key, value)` environment variable assignment.
+@derive(Eq, Show)
+pub struct Entry {
+    pub key: str,
+    pub value: str,
+}
+
+/// Construct an [[Entry]] from owned `key` and `value` strings.
+@inline
+pub fn Entry.new(move key: str, move value: str) -> Entry {
+    Entry { key: move key, value: move value }
+}
+
+/// Zero-allocation result returned by [[EnvScanner.next_into]] and
+/// [[parse_line_into]], reporting the written byte lengths in caller buffers.
+@derive(Copy, Eq, Show)
+pub struct ScannedEntry {
+    pub key_len: u64,
+    pub val_len: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Parser Options
+// ---------------------------------------------------------------------------
+
+/// Configuration controlling `.env` parsing behavior.
+///
+/// - `Options.new()` enables leading UTF-8 BOM stripping (matching
+///   `dotenvy::from_read` / `Iter::load`) and keeps exact `dotenvy 0.15.7`
+///   variable substitution semantics (`default_values: false`).
+/// - `Options.raw()` disables BOM stripping to match `dotenvy::from_read_iter`
+///   / `Iter::new` bit-for-bit.
+@derive(Copy, Eq, Show)
+pub struct Options {
+    /// Strip a leading UTF-8 BOM (`\u{FEFF}`, `[0xEF, 0xBB, 0xBF]`) at the
+    /// beginning of a document.
+    pub strip_bom: bool = true,
+    /// Enable optional POSIX `${VAR:-default}` and `${VAR-default}` fallback
+    /// expansion inside braced substitutions (off by default for 100%
+    /// `dotenvy 0.15.7` parity).
+    pub default_values: bool = false,
+}
+
+/// Default options (`strip_bom: true`, `default_values: false`).
+@inline
+pub fn Options.new() -> Options {
+    Options { strip_bom: true, default_values: false }
+}
+
+/// Raw `dotenvy::from_read_iter` options (`strip_bom: false`, `default_values: false`).
+@inline
+pub fn Options.raw() -> Options {
+    Options { strip_bom: false, default_values: false }
+}
+
+/// Return a copy of `o` with `strip_bom` set.
+@inline
+pub fn Options.with_strip_bom(o: Options, strip_bom: bool) -> Options {
+    Options { strip_bom, default_values: o.default_values }
+}
+
+/// Return a copy of `o` with `default_values` set.
+@inline
+pub fn Options.with_default_values(o: Options, default_values: bool) -> Options {
+    Options { strip_bom: o.strip_bom, default_values }
+}
+
+// ---------------------------------------------------------------------------
+// Serializer Quote Style
+// ---------------------------------------------------------------------------
+
+/// Quoting policy for `.env` serialization.
+@derive(Copy, Eq, Show)
+pub enum QuoteStyle {
+    /// Leave simple values unquoted; double-quote and escape only when needed
+    /// for lossless `dotenvy 0.15.7` round-tripping.
+    Auto,
+    /// Always wrap values in double quotes (`"..."`) with `\\`, `\"`, `\$`,
+    /// and `\n` escapes.
+    Double,
+    /// Prefer single quotes (`'...'`) when the value contains neither `'` nor
+    /// `\`, falling back to double quotes otherwise for lossless round-trip.
+    Single,
+}
+
+// ---------------------------------------------------------------------------
+// Pure Deterministic EnvMap (Backed by HashDoS-Safe `std.SecureMap`)
+// ---------------------------------------------------------------------------
+
+priv const DEFAULT_SIP_KEY_BYTES: [u8; 16] = [
+    0x64u8, 0x6Fu8, 0x74u8, 0x65u8, 0x6Eu8, 0x76u8, 0x79u8, 0x2Du8,
+    0x62u8, 0x6Cu8, 0x6Fu8, 0x6Fu8, 0x64u8, 0x33u8, 0x32u8, 0x32u8,
+]
+
+/// Deterministic SipKey used by pure `caps: []` maps when callers do not supply
+/// a custom key.
+@inline
+pub fn default_sip_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes(DEFAULT_SIP_KEY_BYTES)
+}
+
+/// Pure, HashDoS-resistant key-value environment map preserving insertion order
+/// for deterministic pure `.env` substitution and loading.
+pub struct EnvMap {
+    priv inner: std.SecureMap<str, str>,
+}
+
+/// Create an empty [[EnvMap]] with the deterministic default SipHash key.
+@inline
+pub fn EnvMap.new() -> EnvMap {
+    EnvMap { inner: std.SecureMap.with_key(default_sip_key()) }
+}
+
+/// Create an empty [[EnvMap]] pre-sized for `cap` entries.
+@inline
+pub fn EnvMap.with_capacity(cap: u64) -> EnvMap {
+    EnvMap { inner: std.SecureMap.with_key_and_capacity(default_sip_key(), cap) }
+}
+
+/// Create an empty [[EnvMap]] keyed with a caller-supplied `std.crypto.SipKey`.
+@inline
+pub fn EnvMap.with_key(key: std.crypto.SipKey) -> EnvMap {
+    EnvMap { inner: std.SecureMap.with_key(key) }
+}
+
+/// Number of entries in the map.
+@inline
+pub fn EnvMap.len(m: EnvMap) -> u64 {
+    m.inner.len()
+}
+
+/// Returns `true` if the map contains no entries.
+@inline
+pub fn EnvMap.is_empty(m: EnvMap) -> bool {
+    m.inner.is_empty()
+}
+
+/// Returns `true` if `key` exists in the map (zero allocations).
+@inline
+pub fn EnvMap.contains(m: EnvMap, key: str) -> bool {
+    m.inner.contains_str(key)
+}
+
+/// Borrow the value associated with `key` without cloning, or `.None`.
+@inline
+pub fn EnvMap.get_view(m: EnvMap, key: str) -> Option<view str> {
+    m.inner.get_view_str(key)
+}
+
+/// Return a cloned value for `key`, or `.None` if absent.
+@inline
+pub fn EnvMap.get_cloned(m: EnvMap, key: str) -> Option<str> {
+    m.inner.get_cloned_str(key)
+}
+
+/// Return a cloned value for `key`, or fail with `std.NotFound`.
+@inline
+pub fn EnvMap.get(m: EnvMap, key: str) -> str fails { std.NotFound } {
+    match m.inner.get_cloned_str(key) {
+        .Some(v) => v,
+        .None => fail std.NotFound {},
+    }
+}
+
+/// Insert or overwrite `(key, val)`.
+@inline
+pub fn EnvMap.insert(mut m: EnvMap, move key: str, move val: str) {
+    m.inner.insert(move key, move val)
+}
+
+/// Insert `(key, val)` only if `key` is not already present. Returns `true` if
+/// inserted.
+@inline
+pub fn EnvMap.insert_if_absent(mut m: EnvMap, move key: str, move val: str) -> bool {
+    if m.inner.contains_str(key) {
+        return false
+    }
+    m.inner.insert(move key, move val)
+    true
+}
+
+/// Remove `key` if present, returning its previous value.
+@inline
+pub fn EnvMap.remove(mut m: EnvMap, key: str) -> Option<str> {
+    m.inner.remove(key)
+}
+
+/// Remove all entries while retaining backing capacity.
+@inline
+pub fn EnvMap.clear(mut m: EnvMap) {
+    m.inner.clear()
+}
+
+/// Borrow the stored keys in insertion order.
+@inline
+pub fn EnvMap.keys_view(m: EnvMap) -> [str] {
+    m.inner.keys_view()
+}
+
+/// Borrow the stored values in insertion order.
+@inline
+pub fn EnvMap.values_view(m: EnvMap) -> [str] {
+    m.inner.values_view()
+}
+
+/// Visit every `(key, value)` pair in insertion order without cloning.
+pub fn EnvMap.for_each(m: EnvMap, f: (str, str) -> () fails E) fails E {
+    m.inner.for_each { k, v => f(k, v)? }
+}
+
+/// Convert `m` into a sorted `std.BTreeMap<str, str>`.
+pub fn EnvMap.to_btree_map(m: EnvMap) -> std.BTreeMap<str, str> {
+    let out: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let ks: [str] = m.inner.keys_view()
+    let vs: [str] = m.inner.values_view()
+    let i: u64 = 0u64
+    let n: u64 = ks.len()
+    while i < n {
+        let _ = out.insert(ks[i].clone(), vs[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Pure `EnvLookup` Service & Built-In Layers
+// ---------------------------------------------------------------------------
+
+/// Pure capability-free environment lookup interface for deterministic
+/// variable substitution without OS environment syscalls.
+pub service EnvLookup default EnvLookup.Empty {
+    /// Look up an existing environment variable by name.
+    fn get_var(key: view str) -> Option<str> from {};
+}
+
+/// Default empty environment layer where every variable lookup returns `.None`.
+pub layer EnvLookup.Empty: EnvLookup {
+    fn get_var(key: view str) -> Option<str> {
+        let _ = key
+        .None
+    }
+}
+
+/// Environment lookup layer backed by a borrowed [[EnvMap]].
+pub layer EnvLookup.FromMap(env: EnvMap): EnvLookup {
+    fn get_var(key: view str) -> Option<str> {
+        env.get_cloned(key)
+    }
+}
+
+/// Environment lookup layer backed by a borrowed `std.BTreeMap<str, str>`.
+pub layer EnvLookup.FromBTree(env: std.BTreeMap<str, str>): EnvLookup {
+    fn get_var(key: view str) -> Option<str> {
+        env.get_cloned(key)
+    }
+}
